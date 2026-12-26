@@ -21,6 +21,7 @@ interface LibraryCtx {
   renamePlaylist: (id: number, name: string) => Promise<void>;
   deletePlaylist: (id: number) => Promise<void>;
   setPlaylistTracks: (id: number, ids: number[]) => Promise<void>;
+  setTrackMoods: (id: number, moods: string[]) => Promise<void>;
   exportBackup: () => Promise<string | undefined>;
   importBackup: (json: string) => Promise<ImportSummary | undefined>;
   getTrack: (id: number) => Track | undefined;
@@ -174,6 +175,14 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     [attempt]
   );
 
+  const doSetTrackMoods = useCallback(
+    async (id: number, moods: string[]) => {
+      await api.setTrackMoods(id, moods);
+      patchTrack(id, { moods });
+    },
+    [patchTrack]
+  );
+
   const doExportBackup = useCallback(
     () => attempt(() => api.exportBackup()),
     [attempt]
@@ -216,6 +225,7 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         renamePlaylist: doRenamePl,
         deletePlaylist: doDeletePl,
         setPlaylistTracks: doSetPlTracks,
+        setTrackMoods: doSetTrackMoods,
         exportBackup: doExportBackup,
         importBackup: doImportBackup,
         getTrack,

@@ -2,8 +2,10 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState } from 
 import { api, isAndroid } from "../api";
 import { nativeAndroid, type NativePlayerSnapshot, type NativeTrackItem } from "../nativeAndroid";
 import { useLibrary } from "./LibraryContext";
+import { useSettings } from "./SettingsContext";
 import { setPlayerTime } from "./PlayerTimeContext";
-import type { SleepTimerMode, SleepTimerState, Track } from "../types";
+import { extractCoverColor } from "../utils/coverColor";
+import type { AmbientColor, SleepTimerMode, SleepTimerState, Track } from "../types";
 
 export type RepeatMode = "off" | "all" | "one";
 
@@ -34,8 +36,11 @@ interface PlayerState {
 
 interface PlayerActions {
   playTrack: (track: Track, queue?: Track[]) => void;
+  playAlbumInOrder: (tracks: Track[]) => void;
   playShuffled: (tracks: Track[]) => void;
   playNext: (track: Track) => void;
+  startPreview: (track: Track) => void;
+  stopPreview: () => void;
   togglePlay: () => void;
   next: () => void;
   prev: () => void;
@@ -52,6 +57,8 @@ interface PlayerActions {
 
 interface PlayerCtx extends PlayerActions {
   currentTrack: Track | null;
+  previewTrack: Track | null;
+  ambientColor: AmbientColor | null;
   isPlaying: boolean;
   queue: Track[];
   queueIndex: number;
@@ -111,7 +118,10 @@ function readSession(): PersistedSession | null {
     return {
       folder: parsed.folder,
       currentId: typeof parsed.currentId === "number" ? parsed.currentId : null,
-      positionSecs: typeof parsed.positionSecs === "number" && Number.isFinite(parsed.positionSecs) ? Math.max(0, parsed.positionSecs) : 0,
+      positionSecs:
+        typeof parsed.positionSecs === "number" && Number.isFinite(parsed.positionSecs)
+          ? Math.max(0, parsed.positionSecs)
+          : 0,
       queue: parsed.queue.filter((x): x is number => typeof x === "number"),
       original: Array.isArray(parsed.original)
         ? parsed.original.filter((x): x is number => typeof x === "number")
@@ -155,12 +165,39 @@ function coverMime(path: string): string {
   return "image/jpeg";
 }
 
+/** Selecciona hasta 12 canciones afines de la biblioteca para la Radio local. */
+function pickLocalRadioTracks(seed: Track | undefined, queueIds: number[], map: Map<number, Track>): number[] {
+  const recentSet = new Set(queueIds.slice(-30));
+  const candidates = [...map.values()].filter((t) => !recentSet.has(t.id));
+  if (candidates.length === 0) return [];
+  const seedMoods = new Set((seed?.moods ?? []).map((m) => m.toLowerCase()));
+
+  const scored = candidates.map((t) => {
+    let score = Math.random() * 1.5;
+    if (seed) {
+      for (const m of t.moods ?? []) {
+        if (seedMoods.has(m.toLowerCase())) score += 4;
+      }
+      if (t.artist.toLowerCase() === seed.artist.toLowerCase()) score += 3;
+      if (t.year && seed.year && Math.abs(t.year - seed.year) <= 3) score += 2;
+      if (t.favorite) score += 1;
+    }
+    return { id: t.id, score };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, 12).map((s) => s.id);
+}
+
 export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const { library } = useLibrary();
+  const { localRadioEnabled, dynamicColorEnabled } = useSettings();
   const [state, setState] = useState<PlayerState>(EMPTY);
   const [volume, setVolume] = useState(savedVolume);
   const [showQueue, setShowQueue] = useState(false);
   const [showVinyl, setShowVinyl] = useState(false);
+  const [previewTrack, setPreviewTrack] = useState<Track | null>(null);
+  const [ambientColor, setAmbientColor] = useState<AmbientColor | null>(null);
 
   const trackMap = useMemo(
     () => new Map((library?.tracks ?? []).map((t) => [t.id, t] as const)),
@@ -169,7 +206,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
   const useNative = useMemo(() => isAndroid(), []);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const previewTimerRef = useRef<number | undefined>(undefined);
+  const previewWasPlayingRef = useRef(false);
+  const restoreShuffleRef = useRef(false);
+  const localRadioRef = useRef(localRadioEnabled);
   const mapRef = useRef(trackMap);
+  const volumeRef = useRef(volume);
   const folderRef = useRef<string | null>(library?.folder ?? null);
   const restoredFolderRef = useRef<string | null>(null);
   // Copia siempre al dia: los eventos del audio nunca leen un estado viejo.
@@ -179,6 +222,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const sleepTimerId = useRef<number | undefined>(undefined);
   const lastTimeRef = useRef<number>(0);
   const lastSaveMsRef = useRef<number>(0);
+
+  useEffect(() => {
+    localRadioRef.current = localRadioEnabled;
+  }, [localRadioEnabled]);
 
   // Las acciones solo usan refs, por eso basta con crearlas una vez.
   const [{ actions, update, onEnded, onError, onPlaying, applyNativeSnapshot, persistNow }] = useState(() => {
@@ -191,7 +238,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       const folder = folderRef.current;
       if (!folder) return;
       const s = stateRef.current;
-      const positionSecs = positionOverride ?? (useNative ? lastTimeRef.current : (audioRef.current?.currentTime ?? lastTimeRef.current));
+      const positionSecs =
+        positionOverride ?? (useNative ? lastTimeRef.current : (audioRef.current?.currentTime ?? lastTimeRef.current));
       writeSession({
         folder,
         currentId: s.currentId,
@@ -200,6 +248,28 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         original: s.original,
         repeat: s.repeat,
       });
+    };
+
+    const stopPreviewInternal = (resumeMain: boolean) => {
+      window.clearTimeout(previewTimerRef.current);
+      previewTimerRef.current = undefined;
+      const pAudio = previewAudioRef.current;
+      if (pAudio) {
+        pAudio.pause();
+        pAudio.removeAttribute("src");
+        previewAudioRef.current = null;
+      }
+      setPreviewTrack(null);
+      if (resumeMain && previewWasPlayingRef.current) {
+        previewWasPlayingRef.current = false;
+        if (useNative) {
+          void nativeAndroid.play().catch(() => {});
+        } else {
+          void audioRef.current?.play().catch(() => {});
+        }
+      } else {
+        previewWasPlayingRef.current = false;
+      }
     };
 
     const syncNativeQueue = (queueIds: number[], index: number, autoPlay: boolean, startPositionMs = 0) => {
@@ -213,6 +283,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     };
 
     const start = (index: number, patch: Partial<PlayerState> = {}, autoPlay = true, startPositionSecs = 0) => {
+      stopPreviewInternal(false);
       const queue = patch.queue ?? stateRef.current.queue;
       const track = mapRef.current.get(queue[index]);
       if (!track) return;
@@ -261,16 +332,45 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       });
     };
 
+    const tryLocalRadio = (): boolean => {
+      if (!localRadioRef.current) return false;
+      const s = stateRef.current;
+      const seed = s.currentId !== null ? mapRef.current.get(s.currentId) : undefined;
+      const picks = pickLocalRadioTracks(seed, s.queue, mapRef.current);
+      if (picks.length === 0) return false;
+      const nextQueue = [...s.queue, ...picks];
+      const nextIndex = s.index + 1;
+      const nextOriginal = restoreShuffleRef.current ? nextQueue : s.original;
+      restoreShuffleRef.current = false;
+      start(nextIndex, { queue: nextQueue, original: nextOriginal });
+      return true;
+    };
+
     /** Avanza a la siguiente. Devuelve false si ya no hay mas. */
-    const advance = (wrap: boolean): boolean => {
+    const advance = (wrap: boolean, allowRadio = false): boolean => {
       const s = stateRef.current;
       if (s.index + 1 < s.queue.length) {
         start(s.index + 1);
         return true;
       }
-      if (!wrap || s.queue.length === 0) return false;
-      start(0, s.original ? { queue: shuffled(s.queue) } : {});
-      return true;
+      if (wrap && s.queue.length > 0) {
+        if (restoreShuffleRef.current) {
+          restoreShuffleRef.current = false;
+          const mixed = shuffled(s.queue);
+          start(0, { queue: mixed, original: s.queue });
+        } else {
+          start(0, s.original ? { queue: shuffled(s.queue) } : {});
+        }
+        return true;
+      }
+      if (allowRadio && tryLocalRadio()) {
+        return true;
+      }
+      if (restoreShuffleRef.current) {
+        restoreShuffleRef.current = false;
+        update({ original: s.queue });
+      }
+      return false;
     };
 
     const onEnded = () => {
@@ -284,7 +384,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         audioRef.current.currentTime = 0;
         resume();
       } else {
-        advance(s.repeat === "all");
+        advance(s.repeat === "all", s.repeat === "off");
       }
     };
 
@@ -326,6 +426,17 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             ? prev.queue.indexOf(nextCurrentId)
             : prev.index;
 
+      // Detectar fin natural de cola en Android para activar Radio local
+      const endedAtQueueTail =
+        prev.isPlaying &&
+        !snap.isPlaying &&
+        snap.repeatMode === "off" &&
+        snap.sleepMode === "off" &&
+        prev.queue.length > 0 &&
+        nextIndex === prev.queue.length - 1 &&
+        durSecs > 0 &&
+        posSecs >= durSecs - 1.5;
+
       update({
         isPlaying: snap.isPlaying,
         currentId: nextCurrentId,
@@ -335,6 +446,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         playError: snap.error,
         ...(trackChanged && nextTrack?.dedication ? { showDedication: true } : {}),
       });
+
+      if (endedAtQueueTail) {
+        if (tryLocalRadio()) return;
+      }
 
       const now = Date.now();
       if (trackChanged || !snap.isPlaying || now - lastSaveMsRef.current > 5000) {
@@ -346,6 +461,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const actions: PlayerActions = {
       playTrack(track, list) {
         failsRef.current = 0;
+        restoreShuffleRef.current = false;
         const s = stateRef.current;
         const ids = list ? list.map((t) => t.id) : (s.original ?? s.queue);
         const base = ids.includes(track.id) ? ids : [...ids, track.id];
@@ -356,9 +472,20 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           start(at, { queue: base });
         }
       },
+      playAlbumInOrder(list) {
+        if (list.length === 0) return;
+        failsRef.current = 0;
+        // Recordar si el modo aleatorio global estaba activo para restaurarlo después.
+        if (stateRef.current.original !== null) {
+          restoreShuffleRef.current = true;
+        }
+        const ids = list.map((t) => t.id);
+        start(0, { queue: ids, original: null });
+      },
       playShuffled(list) {
         if (list.length === 0) return;
         failsRef.current = 0;
+        restoreShuffleRef.current = false;
         const base = list.map((t) => t.id);
         const mixed = shuffled(base);
         start(0, { queue: mixed, original: base });
@@ -384,7 +511,36 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         }
         persistNow();
       },
+      startPreview(track) {
+        stopPreviewInternal(false);
+        const wasPlaying = stateRef.current.isPlaying;
+        previewWasPlayingRef.current = wasPlaying;
+        if (wasPlaying) {
+          if (useNative) void nativeAndroid.pause().catch(() => {});
+          else audioRef.current?.pause();
+        }
+        const pAudio = new Audio();
+        pAudio.preload = "auto";
+        pAudio.volume = Math.min(1, Math.max(0.2, volumeRef.current));
+        previewAudioRef.current = pAudio;
+        setPreviewTrack(track);
+        const startOffset = track.durationSecs >= 20 ? Math.floor(track.durationSecs * 0.3) : 0;
+        pAudio.src = api.fileUrl(track.path);
+        const onMeta = () => {
+          pAudio.removeEventListener("loadedmetadata", onMeta);
+          if (Number.isFinite(pAudio.duration) && startOffset > 0) {
+            pAudio.currentTime = Math.min(startOffset, Math.max(0, pAudio.duration - 5));
+          }
+        };
+        pAudio.addEventListener("loadedmetadata", onMeta);
+        void pAudio.play().catch(() => {});
+        previewTimerRef.current = window.setTimeout(() => stopPreviewInternal(true), 12_000);
+      },
+      stopPreview() {
+        stopPreviewInternal(true);
+      },
       togglePlay() {
+        stopPreviewInternal(false);
         const s = stateRef.current;
         if (s.currentId === null) return;
         if (useNative) {
@@ -407,7 +563,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           void nativeAndroid.next().catch((e) => update({ playError: String(e) }));
           return;
         }
-        advance(stateRef.current.repeat !== "off");
+        advance(stateRef.current.repeat !== "off", stateRef.current.repeat === "off");
       },
       prev() {
         const s = stateRef.current;
@@ -430,7 +586,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         if (useNative) {
           const target = Math.max(0, seconds);
           lastTimeRef.current = target;
-          const dur = stateRef.current.currentId ? (mapRef.current.get(stateRef.current.currentId)?.durationSecs ?? 0) : 0;
+          const dur = stateRef.current.currentId
+            ? (mapRef.current.get(stateRef.current.currentId)?.durationSecs ?? 0)
+            : 0;
           setPlayerTime(target, dur);
           void nativeAndroid.seek(target * 1000).catch((e) => update({ playError: String(e) }));
           return;
@@ -442,6 +600,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         setPlayerTime(audio.currentTime, audio.duration);
       },
       setShuffle(on) {
+        restoreShuffleRef.current = false;
         const s = stateRef.current;
         if (on === (s.original !== null)) return;
         if (on) {
@@ -522,7 +681,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       },
       reorderQueue(from, to) {
         const s = stateRef.current;
-        if (to < 0 || to >= s.queue.length) return;
+        if (to < 0 || to >= s.queue.length || from === to) return;
         const queue = without(s.queue, from);
         queue.splice(to, 0, s.queue[from]);
         let index = s.index;
@@ -536,6 +695,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         persistNow();
       },
       clearQueue() {
+        restoreShuffleRef.current = false;
         const s = stateRef.current;
         const queue = s.currentId === null ? [] : [s.currentId];
         update({ queue, original: s.original && queue, index: queue.length - 1 });
@@ -556,6 +716,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       return () => {
         unsub();
         window.clearTimeout(sleepTimerId.current);
+        window.clearTimeout(previewTimerRef.current);
       };
     }
     const audio = new Audio();
@@ -583,6 +744,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     return () => {
       window.clearTimeout(skipTimer.current);
       window.clearTimeout(sleepTimerId.current);
+      window.clearTimeout(previewTimerRef.current);
+      previewAudioRef.current?.pause();
       audio.removeEventListener("timeupdate", onTime);
       audio.removeEventListener("durationchange", onTime);
       audio.removeEventListener("playing", onPlaying);
@@ -596,7 +759,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   }, [useNative, update, onEnded, onError, onPlaying, applyNativeSnapshot, persistNow]);
 
   useEffect(() => {
+    volumeRef.current = volume;
     if (audioRef.current) audioRef.current.volume = volume;
+    if (previewAudioRef.current) previewAudioRef.current.volume = Math.min(1, Math.max(0.2, volume));
     localStorage.setItem("player-volume", String(volume));
   }, [volume]);
 
@@ -667,6 +832,21 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
   const currentTrack = state.currentId === null ? null : (trackMap.get(state.currentId) ?? null);
 
+  // Extraer color ambiental dominante de la portada actual
+  useEffect(() => {
+    if (!dynamicColorEnabled || !currentTrack?.coverPath) {
+      setAmbientColor(null);
+      return;
+    }
+    let active = true;
+    void extractCoverColor(api.fileUrl(currentTrack.coverPath)).then((c) => {
+      if (active) setAmbientColor(c);
+    });
+    return () => {
+      active = false;
+    };
+  }, [dynamicColorEnabled, currentTrack?.coverPath]);
+
   useEffect(() => {
     if (useNative || !("mediaSession" in navigator)) return;
     const session = navigator.mediaSession;
@@ -715,6 +895,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     () => ({
       ...actions,
       currentTrack,
+      previewTrack,
+      ambientColor,
       isPlaying: state.isPlaying,
       queue: state.queue.flatMap((id) => trackMap.get(id) ?? []),
       queueIndex: state.index,
@@ -730,7 +912,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       playError: state.playError,
       sleepTimer: state.sleepTimer,
     }),
-    [actions, currentTrack, state, trackMap, volume, showQueue, showVinyl]
+    [actions, currentTrack, previewTrack, ambientColor, state, trackMap, volume, showQueue, showVinyl]
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

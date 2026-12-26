@@ -1,6 +1,6 @@
 [package]
 name = "reproductor"
-version = "0.1.0"
+version = "0.2.0"
 description = "Reproductor de musica local"
 
 edition = "2024"

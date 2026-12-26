@@ -125,11 +125,20 @@ pub fn scan_with_progress<F: FnMut(usize, usize)>(
                 year: x.year,
                 duration_secs: x.duration_secs,
                 cover_relative: x.cover_relative.clone(),
+                format: x.format.clone(),
+                bitrate_kbps: x.bitrate_kbps,
+                sample_rate_hz: x.sample_rate_hz,
+                bit_depth: x.bit_depth,
+                channels: x.channels,
             },
             None => fallback(path, &rel, size, modified_ns),
         };
-        if previous.is_none() || !cover_ok(&item.cover_relative) {
+        // `format` vacío = fila de una versión anterior: se relee para completar la ficha técnica.
+        if previous.is_none() || !cover_ok(&item.cover_relative) || item.format.is_none() {
             let picture = read_tags(path, &mut item);
+            if item.format.is_none() {
+                item.format = format_from_ext(path);
+            }
             item.cover_relative = picture
                 .and_then(|b| save_cover(&cover_dir, &b))
                 .or_else(|| {
@@ -163,7 +172,20 @@ fn fallback(path: &Path, rel: &str, size: u64, modified_ns: i64) -> ScannedTrack
         year: None,
         duration_secs: 0,
         cover_relative: None,
+        format: format_from_ext(path),
+        bitrate_kbps: None,
+        sample_rate_hz: None,
+        bit_depth: None,
+        channels: None,
     }
+}
+
+fn format_from_ext(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|x| x.to_str())
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(str::to_ascii_uppercase)
 }
 
 /// Completa `track` con las etiquetas del archivo y devuelve la portada incrustada.
@@ -175,7 +197,16 @@ fn read_tags(path: &Path, track: &mut ScannedTrack) -> Option<Vec<u8>> {
         .ok()?
         .read()
         .ok()?;
-    track.duration_secs = file.properties().duration().as_secs();
+    // Las propiedades de audio se leen aunque el archivo no tenga etiquetas.
+    let props = file.properties();
+    track.duration_secs = props.duration().as_secs();
+    track.bitrate_kbps = props
+        .audio_bitrate()
+        .filter(|b| *b > 0)
+        .or_else(|| props.overall_bitrate().filter(|b| *b > 0));
+    track.sample_rate_hz = props.sample_rate();
+    track.bit_depth = props.bit_depth().map(u32::from);
+    track.channels = props.channels().map(u32::from);
     let tag = file.primary_tag().or_else(|| file.first_tag())?;
     let text = |key: ItemKey| tag.get_string(key).map(str::trim).filter(|s| !s.is_empty());
     let artists: Vec<&str> = tag
@@ -287,6 +318,239 @@ fn save_cover(dir: &Path, bytes: &[u8]) -> Option<String> {
 fn read_cover_file(dir: &Path, path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     save_cover(dir, &bytes)
+}
+
+pub const WAVEFORM_MIN_BINS: usize = 16;
+pub const WAVEFORM_MAX_BINS: usize = 128;
+const WAVEFORM_FLAT: f32 = 0.35;
+const WAVEFORM_FLOOR: f32 = 0.10;
+
+/// Calcula una forma de onda aproximada (`bins` valores en `0.10..=1.0`) sin decodificar.
+/// - WAV PCM (8/16/24 bits): energía RMS real por tramo.
+/// - Formatos comprimidos: se muestrean ventanas del contenido y se mide su variación
+///   byte a byte; los tramos silenciosos comprimen en datos muy repetitivos y los fuertes
+///   en datos densos, así que intro tranquila y coro fuerte se distinguen.
+///
+/// Si el archivo no se puede leer o es demasiado pequeño devuelve una línea plana (0.35).
+pub fn compute_waveform(path: &Path, bins: usize) -> Result<Vec<f32>, String> {
+    use std::fs::File;
+    let bins = bins.clamp(WAVEFORM_MIN_BINS, WAVEFORM_MAX_BINS);
+    let flat = vec![WAVEFORM_FLAT; bins];
+    let Ok(mut file) = File::open(path) else {
+        return Ok(flat);
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len < 1024 {
+        return Ok(flat);
+    }
+    let is_wav = path
+        .extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|x| x.eq_ignore_ascii_case("wav"));
+    if is_wav && let Some(pcm) = wav_layout(&mut file, len) {
+        return Ok(match wav_rms(&mut file, &pcm, bins) {
+            Some(e) => normalize_energy(&e, false),
+            None => flat,
+        });
+    }
+    Ok(match compressed_energy(&mut file, len, bins) {
+        Some(e) => normalize_energy(&e, true),
+        None => flat,
+    })
+}
+
+struct PcmLayout {
+    data_offset: u64,
+    data_size: u64,
+    channels: u16,
+    bits: u16,
+}
+
+fn read_at(file: &mut std::fs::File, offset: u64, buf: &mut [u8]) -> Option<usize> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => return None,
+        }
+    }
+    Some(filled)
+}
+
+fn wav_layout(file: &mut std::fs::File, len: u64) -> Option<PcmLayout> {
+    let mut head = [0u8; 12];
+    if read_at(file, 0, &mut head)? < 12 || &head[0..4] != b"RIFF" || &head[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12u64;
+    let mut fmt: Option<(u16, u16, u16)> = None; // (formato, canales, bits)
+    while pos + 8 <= len {
+        let mut ch = [0u8; 8];
+        if read_at(file, pos, &mut ch)? < 8 {
+            return None;
+        }
+        let size = u64::from(u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]));
+        let body = pos + 8;
+        match &ch[0..4] {
+            b"fmt " => {
+                let mut f = [0u8; 16];
+                if size < 16 || read_at(file, body, &mut f)? < 16 {
+                    return None;
+                }
+                let format = u16::from_le_bytes([f[0], f[1]]);
+                let channels = u16::from_le_bytes([f[2], f[3]]);
+                let bits = u16::from_le_bytes([f[14], f[15]]);
+                fmt = Some((format, channels, bits));
+            }
+            b"data" => {
+                let (format, channels, bits) = fmt?;
+                // 1 = PCM, 0xFFFE = WAVE_FORMAT_EXTENSIBLE (normalmente PCM).
+                if !(format == 1 || format == 0xFFFE)
+                    || channels == 0
+                    || !matches!(bits, 8 | 16 | 24)
+                {
+                    return None;
+                }
+                let data_size = size.min(len.saturating_sub(body));
+                return Some(PcmLayout {
+                    data_offset: body,
+                    data_size,
+                    channels,
+                    bits,
+                });
+            }
+            _ => {}
+        }
+        pos = body + size + (size & 1);
+    }
+    None
+}
+
+fn wav_rms(file: &mut std::fs::File, pcm: &PcmLayout, bins: usize) -> Option<Vec<f32>> {
+    const MAX_WINDOW: u64 = 32 * 1024;
+    let bytes_per_sample = u64::from(pcm.bits / 8);
+    let frame = bytes_per_sample * u64::from(pcm.channels);
+    let frames = pcm.data_size / frame;
+    if frames < bins as u64 {
+        return None;
+    }
+    let frames_per_bin = frames / bins as u64;
+    let window = (frames_per_bin * frame).min(MAX_WINDOW / frame * frame).max(frame);
+    let mut buf = vec![0u8; window as usize];
+    let mut out = Vec::with_capacity(bins);
+    for i in 0..bins as u64 {
+        let start = pcm.data_offset + i * frames_per_bin * frame;
+        let n = read_at(file, start, &mut buf)?;
+        let n = n - n % bytes_per_sample as usize;
+        if n == 0 {
+            out.push(0.0);
+            continue;
+        }
+        let mut sum = 0f64;
+        let mut count = 0u64;
+        for s in buf[..n].chunks_exact(bytes_per_sample as usize) {
+            let v = match pcm.bits {
+                8 => (f64::from(s[0]) - 128.0) / 128.0,
+                16 => f64::from(i16::from_le_bytes([s[0], s[1]])) / 32768.0,
+                _ => {
+                    let raw = i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8;
+                    f64::from(raw) / 8_388_608.0
+                }
+            };
+            sum += v * v;
+            count += 1;
+        }
+        out.push((sum / count as f64).sqrt() as f32);
+    }
+    Some(out)
+}
+
+/// Tamaño de una etiqueta ID3v2 al inicio (portadas incrustadas pueden pesar cientos de KB).
+fn id3v2_len(file: &mut std::fs::File) -> u64 {
+    let mut h = [0u8; 10];
+    if read_at(file, 0, &mut h).unwrap_or(0) < 10 || &h[0..3] != b"ID3" {
+        return 0;
+    }
+    let size = h[6..10]
+        .iter()
+        .fold(0u64, |acc, b| (acc << 7) | u64::from(b & 0x7F));
+    let footer = if h[5] & 0x10 != 0 { 10 } else { 0 };
+    10 + size + footer
+}
+
+fn compressed_energy(file: &mut std::fs::File, len: u64, bins: usize) -> Option<Vec<f32>> {
+    const WINDOW: usize = 2048;
+    const WINDOWS_PER_BIN: u64 = 2;
+    let mut start = id3v2_len(file).min(len);
+    // Cabecera del contenedor: se salta un poco del inicio si el archivo es grande.
+    if len > 64 * 1024 {
+        start += (len / 100).min(4096);
+    }
+    // ID3v1 / APE al final.
+    let end = len.saturating_sub(128);
+    if end <= start {
+        return None;
+    }
+    let payload = end - start;
+    if payload < (bins as u64) * 64 {
+        return None;
+    }
+    let bin_span = payload / bins as u64;
+    let win = (WINDOW as u64).min(bin_span / WINDOWS_PER_BIN).max(32) as usize;
+    let mut buf = vec![0u8; win];
+    let mut out = Vec::with_capacity(bins);
+    for i in 0..bins as u64 {
+        let bin_start = start + i * bin_span;
+        let mut total = 0f64;
+        let mut samples = 0u64;
+        for w in 0..WINDOWS_PER_BIN {
+            let off = bin_start + w * (bin_span / WINDOWS_PER_BIN);
+            let n = read_at(file, off, &mut buf)?;
+            if n < 2 {
+                continue;
+            }
+            let data = &buf[..n];
+            // Variación entre bytes vecinos + desviación absoluta respecto a la media.
+            let mean = data.iter().map(|&b| f64::from(b)).sum::<f64>() / n as f64;
+            let mad = data.iter().map(|&b| (f64::from(b) - mean).abs()).sum::<f64>() / n as f64;
+            let diff = data
+                .windows(2)
+                .map(|p| f64::from(p[0].abs_diff(p[1])))
+                .sum::<f64>()
+                / (n - 1) as f64;
+            total += mad + diff;
+            samples += 1;
+        }
+        out.push(if samples == 0 { 0.0 } else { (total / samples as f64) as f32 });
+    }
+    Some(out)
+}
+
+/// Lleva la energía a `0.10..=1.0`. `stretch` usa mínimo-máximo (datos comprimidos, donde
+/// todos los tramos tienen un nivel base alto); si no, se escala respecto al máximo.
+fn normalize_energy(e: &[f32], stretch: bool) -> Vec<f32> {
+    let max = e.iter().copied().filter(|v| v.is_finite()).fold(0f32, f32::max);
+    let min = if stretch {
+        e.iter().copied().filter(|v| v.is_finite()).fold(f32::INFINITY, f32::min)
+    } else {
+        0.0
+    };
+    if max <= 1e-9 {
+        return vec![WAVEFORM_FLOOR; e.len()];
+    }
+    let range = max - min;
+    if range <= max * 1e-4 {
+        return vec![WAVEFORM_FLAT; e.len()];
+    }
+    e.iter()
+        .map(|v| {
+            let t = if v.is_finite() { ((v - min) / range).clamp(0.0, 1.0) } else { 0.0 };
+            (WAVEFORM_FLOOR + (1.0 - WAVEFORM_FLOOR) * t).clamp(WAVEFORM_FLOOR, 1.0)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -546,5 +810,238 @@ mod tests {
         assert_eq!(pls.len(), 1);
         assert_eq!(pls[0].name, "Favoritas viaje");
         assert_eq!(pls[0].track_ids, vec![t2[1].id, t2[0].id]);
+    }
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    #[test]
+    fn moods_set_dedup_and_validation() {
+        let d = tempfile::tempdir().unwrap();
+        wav(&d.path().join("a.wav"), 1);
+        let mut c = db::open(d.path()).unwrap();
+        rescan(d.path(), &mut c);
+        let id = db::library(&c, d.path()).unwrap()[0].id;
+        db::set_track_moods(&mut c, id, &s(&[" Triste ", "alegre", "TRISTE", "", "  "])).unwrap();
+        assert_eq!(
+            db::library(&c, d.path()).unwrap()[0].moods,
+            s(&["alegre", "Triste"])
+        );
+        // Errores: pista inexistente, mood demasiado largo, demasiados moods.
+        assert!(db::set_track_moods(&mut c, 999, &s(&["x"])).is_err());
+        assert!(db::set_track_moods(&mut c, id, &[ "x".repeat(31)]).is_err());
+        let many: Vec<String> = (0..13).map(|i| format!("m{i}")).collect();
+        assert!(db::set_track_moods(&mut c, id, &many).is_err());
+        // Los errores no modifican lo guardado.
+        assert_eq!(db::library(&c, d.path()).unwrap()[0].moods.len(), 2);
+        // 20 variantes que solo difieren en mayúsculas cuentan como una.
+        let dup: Vec<String> = (0..20).map(|i| if i % 2 == 0 { "Calma".into() } else { "calma".into() }).collect();
+        db::set_track_moods(&mut c, id, &dup).unwrap();
+        assert_eq!(db::library(&c, d.path()).unwrap()[0].moods, s(&["Calma"]));
+        db::set_track_moods(&mut c, id, &[]).unwrap();
+        assert!(db::library(&c, d.path()).unwrap()[0].moods.is_empty());
+    }
+
+    #[test]
+    fn backup_round_trip_with_moods_and_v1_compat() {
+        let d1 = tempfile::tempdir().unwrap();
+        wav(&d1.path().join("a.wav"), 1);
+        wav(&d1.path().join("b.wav"), 1);
+        let mut c1 = db::open(d1.path()).unwrap();
+        rescan(d1.path(), &mut c1);
+        let t1 = db::library(&c1, d1.path()).unwrap();
+        // "b" solo tiene moods: también debe ir en el respaldo.
+        db::set_track_moods(&mut c1, t1[1].id, &s(&["Noche", "Viaje"])).unwrap();
+        let json = serde_json::to_string(&db::export_backup(&c1).unwrap()).unwrap();
+        assert!(json.contains("\"moods\""));
+
+        let d2 = tempfile::tempdir().unwrap();
+        wav(&d2.path().join("a.wav"), 1);
+        wav(&d2.path().join("b.wav"), 1);
+        let mut c2 = db::open(d2.path()).unwrap();
+        rescan(d2.path(), &mut c2);
+        let t2 = db::library(&c2, d2.path()).unwrap();
+        db::set_track_moods(&mut c2, t2[0].id, &s(&["Fiesta"])).unwrap();
+        let parsed: crate::models::BackupData = serde_json::from_str(&json).unwrap();
+        let summary = db::import_backup(&mut c2, &parsed).unwrap();
+        assert_eq!(summary.matched_tracks, 1);
+        let t2 = db::library(&c2, d2.path()).unwrap();
+        assert_eq!(t2[1].moods, s(&["Noche", "Viaje"]));
+        // Las pistas que no vienen en el respaldo conservan sus moods.
+        assert_eq!(t2[0].moods, s(&["Fiesta"]));
+
+        // Respaldo v1 sin campo "moods".
+        let v1 = r#"{"version":1,"tracks":[{"path":"a.wav","favorite":true,"dedication":null}],"playlists":[]}"#;
+        let parsed: crate::models::BackupData = serde_json::from_str(v1).unwrap();
+        assert!(parsed.tracks[0].moods.is_empty());
+        db::import_backup(&mut c2, &parsed).unwrap();
+        let t2 = db::library(&c2, d2.path()).unwrap();
+        assert!(t2[0].favorite);
+        assert_eq!(t2[0].moods, s(&["Fiesta"]));
+    }
+
+    #[test]
+    fn migrates_legacy_tracks_table() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join(".reproductor");
+        std::fs::create_dir_all(&app).unwrap();
+        {
+            let c = Connection::open(app.join("library.db")).unwrap();
+            c.execute_batch(
+                "CREATE TABLE tracks (
+                    id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, size INTEGER NOT NULL DEFAULT 0,
+                    modified_ns INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL, artist TEXT NOT NULL,
+                    album TEXT NOT NULL, track_number INTEGER, disc_number INTEGER, year INTEGER,
+                    duration_secs INTEGER NOT NULL DEFAULT 0, cover_relative TEXT, favorite INTEGER NOT NULL DEFAULT 0,
+                    dedication TEXT, present INTEGER NOT NULL DEFAULT 1
+                );
+                INSERT INTO tracks(path,title,artist,album,favorite) VALUES('a.wav','Vieja','X','Y',1);",
+            )
+            .unwrap();
+        }
+        wav(&d.path().join("a.wav"), 2);
+        let mut c = db::open(d.path()).unwrap();
+        // Abrir dos veces no falla (migración idempotente).
+        drop(c);
+        c = db::open(d.path()).unwrap();
+        let cols: Vec<String> = c
+            .prepare("PRAGMA table_info(tracks)")
+            .unwrap()
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for col in ["format", "bitrate_kbps", "sample_rate_hz", "bit_depth", "channels", "waveform"] {
+            assert!(cols.iter().any(|c| c == col), "falta {col}");
+        }
+        let t = db::library(&c, d.path()).unwrap();
+        assert_eq!(t[0].format, None);
+        assert!(t[0].favorite);
+        // Al reescanear, la fila antigua (sin formato) se relee y se completa la ficha técnica.
+        rescan(d.path(), &mut c);
+        let t = db::library(&c, d.path()).unwrap();
+        assert_eq!(t.len(), 1);
+        assert!(t[0].favorite);
+        assert_eq!(t[0].format.as_deref(), Some("WAV"));
+        assert_eq!(t[0].sample_rate_hz, Some(8000));
+        assert_eq!(t[0].channels, Some(1));
+        assert_eq!(t[0].bit_depth, Some(8));
+        assert_eq!(t[0].duration_secs, 2);
+        // Una fila sin formato con el archivo intacto también se relee.
+        c.execute("UPDATE tracks SET format=NULL, sample_rate_hz=NULL", []).unwrap();
+        rescan(d.path(), &mut c);
+        let t = db::library(&c, d.path()).unwrap();
+        assert_eq!(t[0].format.as_deref(), Some("WAV"));
+        assert_eq!(t[0].sample_rate_hz, Some(8000));
+        db::set_track_moods(&mut c, t[0].id, &s(&["ok"])).unwrap();
+    }
+
+    #[test]
+    fn untagged_and_broken_files_get_format() {
+        let d = tempfile::tempdir().unwrap();
+        wav(&d.path().join("sin etiquetas.wav"), 1);
+        std::fs::write(d.path().join("rota.flac"), b"broken").unwrap();
+        let r = scan(d.path(), &[]).unwrap();
+        let w = r.tracks.iter().find(|t| t.relative_path.ends_with(".wav")).unwrap();
+        assert_eq!(w.format.as_deref(), Some("WAV"));
+        assert_eq!(w.sample_rate_hz, Some(8000));
+        assert!(w.bitrate_kbps.is_some());
+        let f = r.tracks.iter().find(|t| t.relative_path.ends_with(".flac")).unwrap();
+        assert_eq!(f.format.as_deref(), Some("FLAC"));
+        assert_eq!(f.sample_rate_hz, None);
+    }
+
+    /// WAV PCM 16 bits mono: 1 s de silencio relativo, 1 s fuerte.
+    fn wav16_quiet_then_loud(path: &Path) {
+        let rate = 8000u32;
+        let mut samples: Vec<i16> = Vec::new();
+        for i in 0..rate * 2 {
+            let amp = if i < rate { 500.0 } else { 20000.0 };
+            let v = (f64::from(i) * 0.3).sin() * amp;
+            samples.push(v as i16);
+        }
+        let data_len = (samples.len() * 2) as u32;
+        let mut v = Vec::new();
+        v.extend(b"RIFF");
+        v.extend((36 + data_len).to_le_bytes());
+        v.extend(b"WAVEfmt ");
+        v.extend(16u32.to_le_bytes());
+        v.extend(1u16.to_le_bytes());
+        v.extend(1u16.to_le_bytes());
+        v.extend(rate.to_le_bytes());
+        v.extend((rate * 2).to_le_bytes());
+        v.extend(2u16.to_le_bytes());
+        v.extend(16u16.to_le_bytes());
+        v.extend(b"data");
+        v.extend(data_len.to_le_bytes());
+        for s in samples {
+            v.extend(s.to_le_bytes());
+        }
+        std::fs::write(path, v).unwrap();
+    }
+
+    fn in_range(w: &[f32]) -> bool {
+        w.iter().all(|v| (0.10..=1.0).contains(v))
+    }
+
+    #[test]
+    fn waveform_wav_uses_real_rms() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("x.wav");
+        wav16_quiet_then_loud(&p);
+        let w = compute_waveform(&p, 64).unwrap();
+        assert_eq!(w.len(), 64);
+        assert!(in_range(&w));
+        let quiet = w[..32].iter().sum::<f32>() / 32.0;
+        let loud = w[32..].iter().sum::<f32>() / 32.0;
+        assert!(loud > 0.9 && quiet < 0.2, "quiet={quiet} loud={loud}");
+        // Límites de bins.
+        assert_eq!(compute_waveform(&p, 1).unwrap().len(), 16);
+        assert_eq!(compute_waveform(&p, 1000).unwrap().len(), 128);
+    }
+
+    #[test]
+    fn waveform_compressed_and_unreadable() {
+        let d = tempfile::tempdir().unwrap();
+        // "Intro" muy repetitiva (silencio comprimido) y luego datos densos.
+        let mut bytes = vec![0u8; 100_000];
+        let mut x: u32 = 12345;
+        for _ in 0..100_000 {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            bytes.push((x >> 16) as u8);
+        }
+        let p = d.path().join("x.mp3");
+        std::fs::write(&p, &bytes).unwrap();
+        let w = compute_waveform(&p, 32).unwrap();
+        assert_eq!(w.len(), 32);
+        assert!(in_range(&w));
+        assert!(w[2] < 0.3 && w[29] > 0.7, "{w:?}");
+
+        let missing = compute_waveform(&d.path().join("no.mp3"), 40).unwrap();
+        assert_eq!(missing, vec![0.35; 40]);
+        let tiny = d.path().join("tiny.ogg");
+        std::fs::write(&tiny, b"abc").unwrap();
+        assert_eq!(compute_waveform(&tiny, 16).unwrap(), vec![0.35; 16]);
+    }
+
+    #[test]
+    fn waveform_cache_round_trip() {
+        let d = tempfile::tempdir().unwrap();
+        wav(&d.path().join("a.wav"), 1);
+        let mut c = db::open(d.path()).unwrap();
+        rescan(d.path(), &mut c);
+        let id = db::library(&c, d.path()).unwrap()[0].id;
+        assert_eq!(db::get_waveform_cache(&c, id).unwrap(), None);
+        db::save_waveform_cache(&c, id, &[0.12345, 1.0, 0.5]).unwrap();
+        let raw: String = c
+            .query_row("SELECT waveform FROM tracks WHERE id=?1", [id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(raw, "[0.123,1,0.5]");
+        assert_eq!(db::get_waveform_cache(&c, id).unwrap(), Some(vec![0.123, 1.0, 0.5]));
+        assert!(db::save_waveform_cache(&c, 999, &[0.5]).is_err());
+        // Un rescan sin cambios conserva la caché.
+        rescan(d.path(), &mut c);
+        assert!(db::get_waveform_cache(&c, id).unwrap().is_some());
     }
 }

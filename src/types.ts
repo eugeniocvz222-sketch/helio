@@ -13,6 +13,12 @@ export interface Track {
   coverPath: string | null;
   favorite: boolean;
   dedication: string | null;
+  format: string | null;
+  bitrateKbps: number | null;
+  sampleRateHz: number | null;
+  bitDepth: number | null;
+  channels: number | null;
+  moods: string[];
 }
 
 export interface Library {
@@ -49,4 +55,16 @@ export interface SleepTimerState {
   mode: SleepTimerMode;
   /** Timestamp epoch ms cuando termina el temporizador (si mode === "timed"). */
   endsAt: number | null;
+}
+
+export interface LyricsSearchHit {
+  trackId: number;
+  snippet: string;
+}
+
+export interface AmbientColor {
+  r: number;
+  g: number;
+  b: number;
+  css: string;
 }

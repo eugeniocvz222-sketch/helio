@@ -36,7 +36,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
   const android = isAndroid();
   const supported = isTauri();
   const [repo, setRepo] = useState(DEFAULT_REPO);
-  const [currentVersion, setCurrentVersion] = useState("0.1.0");
+  const [currentVersion, setCurrentVersion] = useState("0.2.0");
   const [updateInfo, setUpdateInfo] = useState<NativeUpdateInfo | null>(null);
   const [checking, setChecking] = useState(false);
   const [downloading, setDownloading] = useState(false);

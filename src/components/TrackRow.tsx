@@ -1,11 +1,11 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { Track } from "../types";
 import { usePlayer } from "../context/PlayerContext";
 import { useLibrary } from "../context/LibraryContext";
 import { useSettings } from "../context/SettingsContext";
-import { formatTime } from "../utils";
-import { IconHeart, IconMessage, IconMoreVertical, IconPlayNext, IconQueue, IconX } from "../Icons";
+import { formatTime, isLosslessTrack } from "../utils";
+import { IconHeart, IconInfo, IconMessage, IconMoreVertical, IconPlayNext, IconQueue, IconX } from "../Icons";
 import AddToPlaylist from "./AddToPlaylist";
 import DedicationEditor from "./DedicationEditor";
 import TrackActionSheet from "./TrackActionSheet";
@@ -20,14 +20,62 @@ interface Props {
 }
 
 export default function TrackRow({ track, index, queue, showDedicationEditor, actions }: Props) {
-  const { playTrack, playNext, addToQueue, currentTrack } = usePlayer();
+  const { playTrack, playNext, addToQueue, currentTrack, startPreview, stopPreview } = usePlayer();
   const { setFavorite, playlists, setPlaylistTracks, createPlaylist } = useLibrary();
-  const { isMobile, giftMode } = useSettings();
+  const { isMobile, giftMode, setInfoTrackId } = useSettings();
   const [editing, setEditing] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [plSheetOpen, setPlSheetOpen] = useState(false);
   const [newPlName, setNewPlName] = useState("");
-  const play = () => playTrack(track, queue);
+  const [previewing, setPreviewing] = useState(false);
+
+  const pressTimerRef = useRef<number | undefined>(undefined);
+  const pressStartRef = useRef<{ x: number; y: number } | null>(null);
+  const didPreviewRef = useRef(false);
+
+  const lossless = isLosslessTrack(track);
+
+  const clearPress = () => {
+    window.clearTimeout(pressTimerRef.current);
+    pressTimerRef.current = undefined;
+    pressStartRef.current = null;
+    if (didPreviewRef.current) {
+      setPreviewing(false);
+      stopPreview();
+    }
+  };
+
+  const onRowPointerDown = (e: React.PointerEvent) => {
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    if ((e.target as HTMLElement).closest("button, input, textarea, .actions, .tr-mobile-actions")) return;
+    didPreviewRef.current = false;
+    pressStartRef.current = { x: e.clientX, y: e.clientY };
+    window.clearTimeout(pressTimerRef.current);
+    pressTimerRef.current = window.setTimeout(() => {
+      didPreviewRef.current = true;
+      setPreviewing(true);
+      startPreview(track);
+    }, 450);
+  };
+
+  const onRowPointerMove = (e: React.PointerEvent) => {
+    if (!pressStartRef.current || didPreviewRef.current) return;
+    const dx = Math.abs(e.clientX - pressStartRef.current.x);
+    const dy = Math.abs(e.clientY - pressStartRef.current.y);
+    if (dx > 10 || dy > 10) {
+      window.clearTimeout(pressTimerRef.current);
+      pressTimerRef.current = undefined;
+      pressStartRef.current = null;
+    }
+  };
+
+  const play = () => {
+    if (didPreviewRef.current) {
+      didPreviewRef.current = false;
+      return;
+    }
+    playTrack(track, queue);
+  };
 
   const handleAddPl = async (id: number, ids: number[]) => {
     setPlSheetOpen(false);
@@ -44,8 +92,16 @@ export default function TrackRow({ track, index, queue, showDedicationEditor, ac
   if (isMobile) {
     return (
       <div
-        className={`track-row mobile${currentTrack?.id === track.id ? " playing" : ""}`}
+        className={`track-row mobile${currentTrack?.id === track.id ? " playing" : ""}${previewing ? " previewing" : ""}`}
         onClick={play}
+        onPointerDown={onRowPointerDown}
+        onPointerMove={onRowPointerMove}
+        onPointerUp={clearPress}
+        onPointerLeave={clearPress}
+        onPointerCancel={clearPress}
+        onContextMenu={(e) => {
+          if (didPreviewRef.current) e.preventDefault();
+        }}
         onKeyDown={(e) => {
           if (e.key === "Enter" && e.target === e.currentTarget) play();
         }}
@@ -54,7 +110,10 @@ export default function TrackRow({ track, index, queue, showDedicationEditor, ac
         aria-label={`Reproducir ${track.title} de ${track.artist}`}
       >
         <div className="tr-mobile-main">
-          <div className="title">{track.title}</div>
+          <div className="title">
+            {track.title}
+            {lossless && <span className="lossless-badge inline">Lossless</span>}
+          </div>
           <div className="tr-mobile-sub">
             <span className="artist">{track.artist}</span>
             <span className="tr-dot">·</span>
@@ -146,17 +205,26 @@ export default function TrackRow({ track, index, queue, showDedicationEditor, ac
 
   return (
     <div
-      className={`track-row${currentTrack?.id === track.id ? " playing" : ""}`}
+      className={`track-row${currentTrack?.id === track.id ? " playing" : ""}${previewing ? " previewing" : ""}`}
       onClick={play}
+      onPointerDown={onRowPointerDown}
+      onPointerMove={onRowPointerMove}
+      onPointerUp={clearPress}
+      onPointerLeave={clearPress}
+      onPointerCancel={clearPress}
       onKeyDown={(e) => {
         if (e.key === "Enter" && e.target === e.currentTarget) play();
       }}
       role="button"
       tabIndex={0}
       aria-label={`Reproducir ${track.title} de ${track.artist}`}
+      title="Mantén presionado para previsualizar"
     >
       <span className="num">{index + 1}</span>
-      <span className="title" title={track.title}>{track.title}</span>
+      <span className="title" title={track.title}>
+        {track.title}
+        {lossless && <span className="lossless-badge inline">Lossless</span>}
+      </span>
       <span className="artist">{track.artist}</span>
       <span className="album">{track.album}</span>
       <span className="duration">{formatTime(track.durationSecs)}</span>
@@ -181,6 +249,13 @@ export default function TrackRow({ track, index, queue, showDedicationEditor, ac
                 <IconMessage />
               </button>
             )}
+            <button
+              onClick={() => setInfoTrackId(track.id)}
+              aria-label="Ficha técnica y versiones"
+              title="Ficha técnica y versiones"
+            >
+              <IconInfo />
+            </button>
             <button
               onClick={() => playNext(track)}
               aria-label="Reproducir siguiente"

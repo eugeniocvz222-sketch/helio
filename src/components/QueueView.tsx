@@ -1,9 +1,49 @@
+import { useRef, useState } from "react";
 import { usePlayer } from "../context/PlayerContext";
 import { formatTime } from "../utils";
-import { IconX, IconChevronUp, IconChevronDown, IconTrash } from "../Icons";
+import { IconX, IconChevronUp, IconChevronDown, IconTrash, IconGripVertical } from "../Icons";
 
 export default function QueueView() {
   const { queue, queueIndex, removeFromQueue, reorderQueue, setShowQueue, clearQueue } = usePlayer();
+  const [dragFrom, setDragFrom] = useState<number | null>(null);
+  const [dragOver, setDragOver] = useState<number | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  const onHandlePointerDown = (e: React.PointerEvent, index: number) => {
+    e.preventDefault();
+    e.stopPropagation();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    setDragFrom(index);
+    setDragOver(index);
+  };
+
+  const onHandlePointerMove = (e: React.PointerEvent) => {
+    if (dragFrom === null || !listRef.current) return;
+    const rows = listRef.current.querySelectorAll<HTMLElement>("[data-qidx]");
+    let found: number | null = null;
+    for (const row of rows) {
+      const rect = row.getBoundingClientRect();
+      if (e.clientY >= rect.top && e.clientY <= rect.bottom) {
+        found = Number(row.dataset.qidx);
+        break;
+      }
+    }
+    if (found !== null && found !== dragOver) setDragOver(found);
+  };
+
+  const onHandlePointerUp = (e: React.PointerEvent) => {
+    if (dragFrom === null) return;
+    try {
+      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    if (dragOver !== null && dragOver !== dragFrom) {
+      reorderQueue(dragFrom, dragOver);
+    }
+    setDragFrom(null);
+    setDragOver(null);
+  };
 
   if (queue.length === 0) {
     return (
@@ -34,13 +74,24 @@ export default function QueueView() {
           </button>
         </div>
       </div>
-      <div className="queue-list">
+      <div className="queue-list" ref={listRef}>
         {queue.map((t, i) => (
           <div
             key={`${t.id}-${i}`}
-            className={`queue-item${i === queueIndex ? " playing" : ""}`}
+            data-qidx={i}
+            className={`queue-item${i === queueIndex ? " playing" : ""}${dragFrom === i ? " dragging" : ""}${dragOver === i && dragFrom !== null && dragFrom !== i ? " drag-over" : ""}`}
             style={i === queueIndex ? { background: "var(--accent-soft)" } : {}}
           >
+            <button
+              className="drag-handle"
+              aria-label="Arrastrar para reordenar"
+              onPointerDown={(e) => onHandlePointerDown(e, i)}
+              onPointerMove={onHandlePointerMove}
+              onPointerUp={onHandlePointerUp}
+              onPointerCancel={onHandlePointerUp}
+            >
+              <IconGripVertical width={16} height={16} />
+            </button>
             <div className="qi-info">
               <div className="qi-title">{t.title}</div>
               <div className="qi-artist">{t.artist}</div>

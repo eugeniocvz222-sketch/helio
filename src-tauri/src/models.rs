@@ -15,6 +15,12 @@ pub struct Track {
     pub cover_path: Option<String>,
     pub favorite: bool,
     pub dedication: Option<String>,
+    pub format: Option<String>,
+    pub bitrate_kbps: Option<u32>,
+    pub sample_rate_hz: Option<u32>,
+    pub bit_depth: Option<u32>,
+    pub channels: Option<u32>,
+    pub moods: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -44,6 +50,9 @@ pub struct BackupTrack {
     pub path: String,
     pub favorite: bool,
     pub dedication: Option<String>,
+    /// Ausente en respaldos v1: se trata como lista vacía.
+    #[serde(default)]
+    pub moods: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -81,6 +90,11 @@ pub struct ExistingTrack {
     pub year: Option<u32>,
     pub duration_secs: u64,
     pub cover_relative: Option<String>,
+    pub format: Option<String>,
+    pub bitrate_kbps: Option<u32>,
+    pub sample_rate_hz: Option<u32>,
+    pub bit_depth: Option<u32>,
+    pub channels: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +110,18 @@ pub struct ScannedTrack {
     pub year: Option<u32>,
     pub duration_secs: u64,
     pub cover_relative: Option<String>,
+    pub format: Option<String>,
+    pub bitrate_kbps: Option<u32>,
+    pub sample_rate_hz: Option<u32>,
+    pub bit_depth: Option<u32>,
+    pub channels: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricsSearchHit {
+    pub track_id: i64,
+    pub snippet: String,
 }
 
 pub struct ScanResult {

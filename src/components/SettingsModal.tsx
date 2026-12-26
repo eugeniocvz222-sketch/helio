@@ -8,9 +8,11 @@ import {
   IconDownload,
   IconFolderOpen,
   IconLock,
+  IconRadio,
   IconRefresh,
   IconSettings,
   IconSnowflake,
+  IconSparkles,
   IconUnlock,
   IconUpload,
   IconX,
@@ -25,6 +27,12 @@ export default function SettingsModal() {
     setSnowEnabled,
     giftMode,
     setGiftMode,
+    dynamicColorEnabled,
+    setDynamicColorEnabled,
+    visualizerEnabled,
+    setVisualizerEnabled,
+    localRadioEnabled,
+    setLocalRadioEnabled,
   } = useSettings();
   const {
     library,
@@ -158,6 +166,39 @@ export default function SettingsModal() {
               </span>
             </span>
             <span className={`toggle-pill${giftMode ? " on" : ""}`} aria-hidden="true" />
+          </button>
+
+          <button className="settings-toggle" onClick={() => setDynamicColorEnabled(!dynamicColorEnabled)} aria-pressed={dynamicColorEnabled}>
+            <span className="settings-toggle-info">
+              <IconSparkles />
+              <span>
+                <strong>Color ambiental dinámico</strong>
+                <small>Tiñe el vinilo y mini-player según la portada</small>
+              </span>
+            </span>
+            <span className={`toggle-pill${dynamicColorEnabled ? " on" : ""}`} aria-hidden="true" />
+          </button>
+
+          <button className="settings-toggle" onClick={() => setVisualizerEnabled(!visualizerEnabled)} aria-pressed={visualizerEnabled}>
+            <span className="settings-toggle-info">
+              <IconSparkles />
+              <span>
+                <strong>Visualizador de espectro</strong>
+                <small>Aro reactivo alrededor del disco girasol</small>
+              </span>
+            </span>
+            <span className={`toggle-pill${visualizerEnabled ? " on" : ""}`} aria-hidden="true" />
+          </button>
+
+          <button className="settings-toggle" onClick={() => setLocalRadioEnabled(!localRadioEnabled)} aria-pressed={localRadioEnabled}>
+            <span className="settings-toggle-info">
+              <IconRadio />
+              <span>
+                <strong>Radio local automática</strong>
+                <small>Continúa con canciones afines al terminar la cola</small>
+              </span>
+            </span>
+            <span className={`toggle-pill${localRadioEnabled ? " on" : ""}`} aria-hidden="true" />
           </button>
         </div>
 

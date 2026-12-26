@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { usePlayer } from "../context/PlayerContext";
 import { usePlayerTime } from "../context/PlayerTimeContext";
+import { useSettings } from "../context/SettingsContext";
+import { IconMaximize, IconShare } from "../Icons";
 import { parseLrc } from "../utils";
 
 interface Props {
@@ -10,6 +12,7 @@ interface Props {
 
 export default function LyricsView({ trackId }: Props) {
   const { seek } = usePlayer();
+  const { setShowKaraoke, setLyricsCardTrackId } = useSettings();
   const { currentTime } = usePlayerTime();
   const [raw, setRaw] = useState<string | null>(null);
   const [loadedId, setLoadedId] = useState<number | null>(null);
@@ -69,23 +72,33 @@ export default function LyricsView({ trackId }: Props) {
   }
 
   return (
-    <div className={`lyrics-scroll${parsed.synced ? " synced" : ""}`}>
-      {parsed.lines.map((line, i) =>
-        parsed.synced && line.time !== null ? (
-          <button
-            key={`${i}-${line.time}`}
-            ref={i === activeIndex ? activeRef : null}
-            className={`lyrics-line${i === activeIndex ? " active" : ""}`}
-            onClick={() => seek(line.time!)}
-          >
-            {line.text || "♪"}
-          </button>
-        ) : (
-          <p key={i} className={`lyrics-line plain${line.text === "" ? " gap" : ""}`}>
-            {line.text}
-          </p>
-        )
-      )}
+    <div className="lyrics-panel-wrap">
+      <div className="lyrics-toolbar">
+        <button className="lyrics-tool-chip" onClick={() => setShowKaraoke(true)}>
+          <IconMaximize width={14} height={14} /> Karaoke
+        </button>
+        <button className="lyrics-tool-chip" onClick={() => setLyricsCardTrackId(trackId)}>
+          <IconShare width={14} height={14} /> Tarjeta
+        </button>
+      </div>
+      <div className={`lyrics-scroll${parsed.synced ? " synced" : ""}`}>
+        {parsed.lines.map((line, i) =>
+          parsed.synced && line.time !== null ? (
+            <button
+              key={`${i}-${line.time}`}
+              ref={i === activeIndex ? activeRef : null}
+              className={`lyrics-line${i === activeIndex ? " active" : ""}`}
+              onClick={() => seek(line.time!)}
+            >
+              {line.text || "♪"}
+            </button>
+          ) : (
+            <p key={i} className={`lyrics-line plain${line.text === "" ? " gap" : ""}`}>
+              {line.text}
+            </p>
+          )
+        )}
+      </div>
     </div>
   );
 }

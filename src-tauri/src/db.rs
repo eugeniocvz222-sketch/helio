@@ -31,7 +31,44 @@ pub fn open(root: &Path) -> Result<Connection, String> {
             position INTEGER NOT NULL, PRIMARY KEY(playlist_id, track_id)
         );"
     ).map_err(db_error)?;
+    migrate(&conn)?;
     Ok(conn)
+}
+
+/// Columnas añadidas después de la v1; se agregan solo si faltan (idempotente).
+const EXTRA_TRACK_COLUMNS: &[(&str, &str)] = &[
+    ("format", "TEXT"),
+    ("bitrate_kbps", "INTEGER"),
+    ("sample_rate_hz", "INTEGER"),
+    ("bit_depth", "INTEGER"),
+    ("channels", "INTEGER"),
+    ("waveform", "TEXT"),
+];
+
+fn migrate(conn: &Connection) -> Result<(), String> {
+    let existing: Vec<String> = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(tracks)")
+            .map_err(db_error)?;
+        stmt.query_map([], |r| r.get::<_, String>(1))
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?
+    };
+    for (name, kind) in EXTRA_TRACK_COLUMNS {
+        if !existing.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+            conn.execute_batch(&format!("ALTER TABLE tracks ADD COLUMN {name} {kind};"))
+                .map_err(db_error)?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS track_moods (
+            track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+            mood TEXT NOT NULL,
+            PRIMARY KEY(track_id, mood)
+        );",
+    )
+    .map_err(db_error)
 }
 
 fn db_error(e: rusqlite::Error) -> String {
@@ -42,7 +79,8 @@ fn opt_u32(v: Option<i64>) -> Option<u32> {
 }
 
 pub fn existing(conn: &Connection) -> Result<Vec<ExistingTrack>, String> {
-    let mut stmt = conn.prepare("SELECT path,size,modified_ns,title,artist,album,track_number,disc_number,year,duration_secs,cover_relative FROM tracks")
+    let mut stmt = conn.prepare("SELECT path,size,modified_ns,title,artist,album,track_number,disc_number,year,duration_secs,cover_relative,
+                                 format,bitrate_kbps,sample_rate_hz,bit_depth,channels FROM tracks")
         .map_err(db_error)?;
     let rows = stmt
         .query_map([], |r| {
@@ -58,6 +96,11 @@ pub fn existing(conn: &Connection) -> Result<Vec<ExistingTrack>, String> {
                 year: opt_u32(r.get(8)?),
                 duration_secs: r.get::<_, i64>(9)?.max(0) as u64,
                 cover_relative: r.get(10)?,
+                format: r.get(11)?,
+                bitrate_kbps: opt_u32(r.get(12)?),
+                sample_rate_hz: opt_u32(r.get(13)?),
+                bit_depth: opt_u32(r.get(14)?),
+                channels: opt_u32(r.get(15)?),
             })
         })
         .map_err(db_error)?;
@@ -69,20 +112,46 @@ pub fn apply_scan(conn: &mut Connection, scanned: &[ScannedTrack]) -> Result<(),
     tx.execute("UPDATE tracks SET present=0", [])
         .map_err(db_error)?;
     for item in scanned {
-        tx.execute("INSERT INTO tracks(path,size,modified_ns,title,artist,album,track_number,disc_number,year,duration_secs,cover_relative,present)
-                    VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1)
-                    ON CONFLICT(path) DO UPDATE SET size=excluded.size,modified_ns=excluded.modified_ns,title=excluded.title,
+        // Si el archivo cambió (tamaño o fecha), la forma de onda guardada ya no vale.
+        tx.execute("INSERT INTO tracks(path,size,modified_ns,title,artist,album,track_number,disc_number,year,duration_secs,cover_relative,
+                    format,bitrate_kbps,sample_rate_hz,bit_depth,channels,present)
+                    VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,1)
+                    ON CONFLICT(path) DO UPDATE SET
+                    waveform=CASE WHEN tracks.size=excluded.size AND tracks.modified_ns=excluded.modified_ns THEN tracks.waveform ELSE NULL END,
+                    size=excluded.size,modified_ns=excluded.modified_ns,title=excluded.title,
                     artist=excluded.artist,album=excluded.album,track_number=excluded.track_number,disc_number=excluded.disc_number,
-                    year=excluded.year,duration_secs=excluded.duration_secs,cover_relative=excluded.cover_relative,present=1",
+                    year=excluded.year,duration_secs=excluded.duration_secs,cover_relative=excluded.cover_relative,
+                    format=excluded.format,bitrate_kbps=excluded.bitrate_kbps,sample_rate_hz=excluded.sample_rate_hz,
+                    bit_depth=excluded.bit_depth,channels=excluded.channels,present=1",
             params![item.relative_path,item.size.min(i64::MAX as u64) as i64,item.modified_ns,item.title,item.artist,item.album,
                 item.track_number.map(i64::from),item.disc_number.map(i64::from),item.year.map(i64::from),
-                item.duration_secs.min(i64::MAX as u64) as i64,item.cover_relative]).map_err(db_error)?;
+                item.duration_secs.min(i64::MAX as u64) as i64,item.cover_relative,
+                item.format,item.bitrate_kbps.map(i64::from),item.sample_rate_hz.map(i64::from),
+                item.bit_depth.map(i64::from),item.channels.map(i64::from)]).map_err(db_error)?;
     }
     tx.commit().map_err(db_error)
 }
 
+fn all_moods(conn: &Connection) -> Result<HashMap<i64, Vec<String>>, String> {
+    let mut stmt = conn
+        .prepare("SELECT track_id, mood FROM track_moods ORDER BY mood COLLATE NOCASE")
+        .map_err(db_error)?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .map_err(db_error)?;
+    let mut map: HashMap<i64, Vec<String>> = HashMap::new();
+    for row in rows {
+        let (id, mood) = row.map_err(db_error)?;
+        map.entry(id).or_default().push(mood);
+    }
+    Ok(map)
+}
+
 pub fn library(conn: &Connection, root: &Path) -> Result<Vec<Track>, String> {
-    let mut stmt = conn.prepare("SELECT id,path,title,artist,album,track_number,disc_number,year,duration_secs,cover_relative,favorite,dedication FROM tracks WHERE present=1 ORDER BY artist COLLATE NOCASE, year, album COLLATE NOCASE, disc_number, track_number, title COLLATE NOCASE")
+    let mut moods = all_moods(conn)?;
+    let mut stmt = conn.prepare("SELECT id,path,title,artist,album,track_number,disc_number,year,duration_secs,cover_relative,favorite,dedication,
+                                 format,bitrate_kbps,sample_rate_hz,bit_depth,channels
+                                 FROM tracks WHERE present=1 ORDER BY artist COLLATE NOCASE, year, album COLLATE NOCASE, disc_number, track_number, title COLLATE NOCASE")
         .map_err(db_error)?;
     let rows = stmt
         .query_map([], |r| {
@@ -91,8 +160,9 @@ pub fn library(conn: &Connection, root: &Path) -> Result<Vec<Track>, String> {
                 rel.replace('/', std::path::MAIN_SEPARATOR_STR),
             ));
             let cover: Option<String> = r.get(9)?;
+            let id: i64 = r.get(0)?;
             Ok(Track {
-                id: r.get(0)?,
+                id,
                 path: clean_path(&abs),
                 title: r.get(2)?,
                 artist: r.get(3)?,
@@ -105,10 +175,122 @@ pub fn library(conn: &Connection, root: &Path) -> Result<Vec<Track>, String> {
                     .map(|p| clean_path(&root.join(".reproductor").join("covers").join(p))),
                 favorite: r.get::<_, i64>(10)? != 0,
                 dedication: r.get(11)?,
+                format: r.get(12)?,
+                bitrate_kbps: opt_u32(r.get(13)?),
+                sample_rate_hz: opt_u32(r.get(14)?),
+                bit_depth: opt_u32(r.get(15)?),
+                channels: opt_u32(r.get(16)?),
+                moods: moods.remove(&id).unwrap_or_default(),
             })
         })
         .map_err(db_error)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
+}
+
+/// Pistas presentes con su ruta absoluta (para buscar en letras).
+pub fn present_track_paths(conn: &Connection, root: &Path) -> Result<Vec<(i64, PathBuf)>, String> {
+    let mut stmt = conn
+        .prepare("SELECT id,path FROM tracks WHERE present=1 ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE, disc_number, track_number, title COLLATE NOCASE")
+        .map_err(db_error)?;
+    let rows = stmt
+        .query_map([], |r| {
+            let rel: String = r.get(1)?;
+            Ok((
+                r.get::<_, i64>(0)?,
+                root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)),
+            ))
+        })
+        .map_err(db_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
+}
+
+pub const MAX_MOODS: usize = 12;
+pub const MAX_MOOD_CHARS: usize = 30;
+
+/// Recorta, quita vacíos y duplicados (sin distinguir mayúsculas) y valida límites.
+pub fn normalize_moods(moods: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for m in moods {
+        let m = m.trim();
+        if m.is_empty() {
+            continue;
+        }
+        if m.chars().count() > MAX_MOOD_CHARS {
+            return Err(format!(
+                "Cada estado de ánimo puede tener como máximo {MAX_MOOD_CHARS} caracteres."
+            ));
+        }
+        let lower = m.to_lowercase();
+        if out.iter().any(|o| o.to_lowercase() == lower) {
+            continue;
+        }
+        out.push(m.to_owned());
+    }
+    if out.len() > MAX_MOODS {
+        return Err(format!(
+            "Una pista puede tener como máximo {MAX_MOODS} estados de ánimo."
+        ));
+    }
+    Ok(out)
+}
+
+fn replace_moods(tx: &rusqlite::Transaction<'_>, track_id: i64, moods: &[String]) -> Result<(), String> {
+    tx.execute("DELETE FROM track_moods WHERE track_id=?1", [track_id])
+        .map_err(db_error)?;
+    for m in moods {
+        tx.execute(
+            "INSERT OR IGNORE INTO track_moods(track_id,mood) VALUES(?1,?2)",
+            params![track_id, m],
+        )
+        .map_err(db_error)?;
+    }
+    Ok(())
+}
+
+pub fn set_track_moods(conn: &mut Connection, track_id: i64, moods: &[String]) -> Result<(), String> {
+    let moods = normalize_moods(moods)?;
+    let tx = conn.transaction().map_err(db_error)?;
+    let exists: bool = tx
+        .query_row("SELECT EXISTS(SELECT 1 FROM tracks WHERE id=?1)", [track_id], |r| r.get(0))
+        .map_err(db_error)?;
+    if !exists {
+        return Err("No se encontró la pista.".into());
+    }
+    replace_moods(&tx, track_id, &moods)?;
+    tx.commit().map_err(db_error)
+}
+
+pub fn get_waveform_cache(conn: &Connection, track_id: i64) -> Result<Option<Vec<f32>>, String> {
+    let raw: Option<Option<String>> = conn
+        .query_row("SELECT waveform FROM tracks WHERE id=?1", [track_id], |r| r.get(0))
+        .optional()
+        .map_err(db_error)?;
+    Ok(raw
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Vec<f32>>(&s).ok())
+        .filter(|v| !v.is_empty()))
+}
+
+pub fn save_waveform_cache(conn: &Connection, track_id: i64, peaks: &[f32]) -> Result<(), String> {
+    let parts: Vec<String> = peaks
+        .iter()
+        .map(|p| {
+            let v = if p.is_finite() { (*p * 1000.0).round() / 1000.0 } else { 0.0 };
+            // Formato compacto: "0.5" en vez de "0.500".
+            let s = format!("{v:.3}");
+            let s = s.trim_end_matches('0').trim_end_matches('.');
+            if s.is_empty() || s == "-" { "0".to_owned() } else { s.to_owned() }
+        })
+        .collect();
+    let json = format!("[{}]", parts.join(","));
+    if conn
+        .execute("UPDATE tracks SET waveform=?1 WHERE id=?2", params![json, track_id])
+        .map_err(db_error)?
+        == 0
+    {
+        return Err("No se encontró la pista.".into());
+    }
+    Ok(())
 }
 
 fn clean_path(path: &Path) -> String {
@@ -267,15 +449,21 @@ pub fn track_relative_path(conn: &Connection, id: i64) -> Result<Option<String>,
 }
 
 pub fn export_backup(conn: &Connection) -> Result<BackupData, String> {
+    let mut moods = all_moods(conn)?;
     let mut stmt = conn
-        .prepare("SELECT path,favorite,dedication FROM tracks WHERE favorite=1 OR dedication IS NOT NULL ORDER BY path")
+        .prepare("SELECT id,path,favorite,dedication FROM tracks
+                  WHERE favorite=1 OR dedication IS NOT NULL
+                     OR EXISTS(SELECT 1 FROM track_moods m WHERE m.track_id=tracks.id)
+                  ORDER BY path")
         .map_err(db_error)?;
     let tracks = stmt
         .query_map([], |r| {
+            let id: i64 = r.get(0)?;
             Ok(BackupTrack {
-                path: r.get(0)?,
-                favorite: r.get::<_, i64>(1)? != 0,
-                dedication: r.get(2)?,
+                path: r.get(1)?,
+                favorite: r.get::<_, i64>(2)? != 0,
+                dedication: r.get(3)?,
+                moods: moods.remove(&id).unwrap_or_default(),
             })
         })
         .map_err(db_error)?
@@ -347,6 +535,13 @@ pub fn import_backup(conn: &mut Connection, data: &BackupData) -> Result<ImportS
                 )
                 .map_err(db_error)?;
             }
+        }
+        // Solo se tocan los estados de ánimo de las pistas que traen alguno en el respaldo.
+        if !bt.moods.is_empty()
+            && let Ok(moods) = normalize_moods(&bt.moods)
+            && !moods.is_empty()
+        {
+            replace_moods(&tx, track_id, &moods)?;
         }
     }
 

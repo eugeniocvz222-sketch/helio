@@ -20,6 +20,7 @@ import {
   IconVinyl,
   IconMoon,
   IconSettings,
+  IconCar,
 } from "../Icons";
 
 const NEXT_REPEAT: Record<RepeatMode, RepeatMode> = { off: "all", all: "one", one: "off" };
@@ -64,14 +65,25 @@ function MiniProgress() {
 export default function PlayerBar() {
   const p = usePlayer();
   const { setFavorite } = useLibrary();
-  const { isMobile, setShowSleepTimer, setShowSettings } = useSettings();
+  const { isMobile, setShowSleepTimer, setShowSettings, setShowDriveMode } = useSettings();
   const track = p.currentTrack;
   const muted = p.volume === 0;
 
+  const ambientStyle = p.ambientColor
+    ? ({
+        background: `linear-gradient(90deg, rgba(${p.ambientColor.r}, ${p.ambientColor.g}, ${p.ambientColor.b}, 0.35), var(--bg-base) 72%)`,
+      } as React.CSSProperties)
+    : undefined;
+
   if (isMobile) {
     return (
-      <div className="player-bar mini-player">
+      <div className="player-bar mini-player" style={ambientStyle}>
         <MiniProgress />
+        {p.previewTrack && (
+          <div className="preview-pill" role="status">
+            Vista previa: {p.previewTrack.title}
+          </div>
+        )}
         <button
           className="mini-now"
           disabled={!track}
@@ -126,7 +138,12 @@ export default function PlayerBar() {
   }
 
   return (
-    <div className="player-bar">
+    <div className="player-bar" style={ambientStyle}>
+      {p.previewTrack && (
+        <div className="preview-pill" role="status">
+          Vista previa: {p.previewTrack.title} (suelta para volver)
+        </div>
+      )}
       <div className="player-now">
         {track ? (
           <>
@@ -190,6 +207,14 @@ export default function PlayerBar() {
           aria-label={track?.favorite ? "Quitar de favoritas" : "Agregar a favoritas"}
         >
           <IconHeart filled={track?.favorite ?? false} />
+        </button>
+        <button
+          aria-label="Modo conducción"
+          onClick={() => setShowDriveMode(true)}
+          disabled={!track}
+          title="Modo conducción / bolsillo"
+        >
+          <IconCar />
         </button>
         <button
           aria-label="Temporizador de apagado"

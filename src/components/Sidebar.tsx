@@ -12,6 +12,7 @@ import {
   IconTrash,
   IconRefresh,
   IconFolderOpen,
+  IconTag,
 } from "../Icons";
 import Modal from "./Modal";
 import Sunflower from "./Sunflower";
@@ -23,6 +24,7 @@ export type View =
   | "artists"
   | "favorites"
   | "dedications"
+  | "moods"
   | "playlist";
 
 interface Props {
@@ -77,6 +79,9 @@ export default function Sidebar({ view, playlistId, onNavigate: nav }: Props) {
         </button>
         <button className={`nav-item${view === "dedications" ? " active" : ""}`} onClick={() => nav("dedications")}>
           <IconMessage /> <span>Dedicatorias</span>
+        </button>
+        <button className={`nav-item${view === "moods" ? " active" : ""}`} onClick={() => nav("moods")}>
+          <IconTag /> <span>Ánimos</span>
         </button>
       </div>
 

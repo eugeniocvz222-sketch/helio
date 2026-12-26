@@ -1,10 +1,11 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { api } from "./api";
 import { LibraryProvider, useLibrary } from "./context/LibraryContext";
 import { PlayerProvider, usePlayer } from "./context/PlayerContext";
 import { SettingsProvider, useSettings } from "./context/SettingsContext";
 import { UpdateProvider } from "./context/UpdateContext";
 import { normalizeText, plural } from "./utils";
-import type { Track } from "./types";
+import type { LyricsSearchHit, Track } from "./types";
 import WelcomeScreen from "./components/WelcomeScreen";
 import Sidebar, { type View } from "./components/Sidebar";
 import BottomNav, { type MobileTab } from "./components/BottomNav";
@@ -16,11 +17,18 @@ import AlbumDetail from "./components/AlbumDetail";
 import ArtistDetail from "./components/ArtistDetail";
 import FavoritesView from "./components/FavoritesView";
 import DedicationsView from "./components/DedicationsView";
+import MoodsView from "./components/MoodsView";
 import PlaylistView from "./components/PlaylistView";
 import PlaylistsMobileView from "./components/PlaylistsMobileView";
 import HomeView from "./components/HomeView";
 import QueueView from "./components/QueueView";
 import VinylMode from "./components/VinylMode";
+import KaraokeMode from "./components/KaraokeMode";
+import DriveMode from "./components/DriveMode";
+import AlbumBookletModal from "./components/AlbumBookletModal";
+import LyricsCardModal from "./components/LyricsCardModal";
+import TrackInfoModal from "./components/TrackInfoModal";
+import MoodEditorModal from "./components/MoodEditorModal";
 import DedicationCard from "./components/DedicationCard";
 import SleepTimerModal from "./components/SleepTimerModal";
 import SettingsModal from "./components/SettingsModal";
@@ -35,14 +43,15 @@ type Detail =
 const NO_TRACKS: Track[] = [];
 
 function AppContent() {
-  const { library, error, clearError } = useLibrary();
-  const { showQueue } = usePlayer();
+  const { library, error, clearError, getTrack, setTrackMoods } = useLibrary();
+  const { showQueue, playTrack } = usePlayer();
   const { isMobile } = useSettings();
   const [view, setView] = useState<View>("home");
   const [playlistId, setPlaylistId] = useState<number | null>(null);
   const [showMobilePlaylists, setShowMobilePlaylists] = useState(false);
   const [detail, setDetail] = useState<Detail | null>(null);
   const [search, setSearch] = useState("");
+  const [lyricHits, setLyricHits] = useState<LyricsSearchHit[]>([]);
 
   const tracks = library?.tracks ?? NO_TRACKS;
   const index = useMemo(
@@ -54,6 +63,29 @@ function AppContent() {
     () => (query ? index.filter(([, text]) => text.includes(query)).map(([t]) => t) : NO_TRACKS),
     [index, query]
   );
+
+  // Búsqueda dentro de letras locales (.lrc / .txt) con debounce de 300ms
+  useEffect(() => {
+    if (query.length < 2 || !library?.folder) {
+      setLyricHits([]);
+      return;
+    }
+    let active = true;
+    const timer = window.setTimeout(() => {
+      void api
+        .searchLyrics(query)
+        .then((hits) => {
+          if (active) setLyricHits(hits);
+        })
+        .catch(() => {
+          if (active) setLyricHits([]);
+        });
+    }, 300);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [query, library?.folder]);
 
   if (!library?.folder) return <WelcomeScreen />;
 
@@ -82,7 +114,7 @@ function AppContent() {
     }
     setShowMobilePlaylists(false);
     if (tab === "library") {
-      if (view !== "albums" && view !== "tracks" && view !== "artists") {
+      if (view !== "albums" && view !== "tracks" && view !== "artists" && view !== "moods") {
         setView("albums");
       }
       setPlaylistId(null);
@@ -93,8 +125,8 @@ function AppContent() {
   };
 
   const librarySubNav = isMobile && !query && !detail && !showMobilePlaylists &&
-    (view === "albums" || view === "tracks" || view === "artists") && (
-      <div className="library-subtabs" role="tablist" aria-label="Vista de biblioteca">
+    (view === "albums" || view === "tracks" || view === "artists" || view === "moods") && (
+      <div className="library-subtabs four" role="tablist" aria-label="Vista de biblioteca">
         <button role="tab" aria-selected={view === "albums"} className={view === "albums" ? "active" : ""} onClick={() => setView("albums")}>
           Discos
         </button>
@@ -103,6 +135,9 @@ function AppContent() {
         </button>
         <button role="tab" aria-selected={view === "artists"} className={view === "artists" ? "active" : ""} onClick={() => setView("artists")}>
           Artistas
+        </button>
+        <button role="tab" aria-selected={view === "moods"} className={view === "moods" ? "active" : ""} onClick={() => setView("moods")}>
+          Ánimos
         </button>
       </div>
     );
@@ -113,6 +148,29 @@ function AppContent() {
         <div>
           <h2 className="view-title">Resultados</h2>
           <TrackList tracks={found} queue={found} showDedicationEditor />
+          {lyricHits.length > 0 && (
+            <section className="lyrics-search-section">
+              <h3 className="home-section">En las letras</h3>
+              <div className="lyrics-search-list">
+                {lyricHits.map((hit) => {
+                  const track = getTrack(hit.trackId);
+                  if (!track) return null;
+                  return (
+                    <button
+                      key={`${hit.trackId}-${hit.snippet}`}
+                      className="lyrics-hit-card"
+                      onClick={() => playTrack(track)}
+                    >
+                      <span className="lyrics-hit-snippet">“{hit.snippet}”</span>
+                      <span className="lyrics-hit-meta">
+                        {track.title} — {track.artist}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          )}
         </div>
       );
     }
@@ -180,6 +238,8 @@ function AppContent() {
         return <FavoritesView tracks={tracks} />;
       case "dedications":
         return <DedicationsView tracks={tracks} />;
+      case "moods":
+        return <MoodsView tracks={tracks} />;
       case "playlist":
         return playlistId === null ? null : (
           <PlaylistView
@@ -215,6 +275,12 @@ function AppContent() {
       )}
       {showQueue && <QueueView />}
       <VinylMode />
+      <KaraokeMode />
+      <DriveMode />
+      <AlbumBookletModal />
+      <LyricsCardModal />
+      <TrackInfoModal />
+      <MoodEditorModal onSaveMoods={setTrackMoods} />
       <DedicationCard />
       <SleepTimerModal />
       <SettingsModal />

@@ -1,18 +1,22 @@
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { useLibrary } from "../context/LibraryContext";
 import { usePlayer, type RepeatMode } from "../context/PlayerContext";
-import { usePlayerTime } from "../context/PlayerTimeContext";
 import { useSettings } from "../context/SettingsContext";
-import { formatTime } from "../utils";
+import { findAlternateVersions, formatAudioSpecs, isLosslessTrack } from "../utils";
+import AudioVisualizer from "./AudioVisualizer";
 import DefaultCover from "./DefaultCover";
 import LyricsView from "./LyricsView";
 import Snow from "./Snow";
 import { Petals } from "./Sunflower";
+import WaveformSeekbar from "./WaveformSeekbar";
 import {
+  IconCar,
   IconChevronDown,
   IconFileText,
   IconHeart,
+  IconImage,
+  IconInfo,
   IconMoon,
   IconPause,
   IconPlay,
@@ -22,48 +26,46 @@ import {
   IconShuffle,
   IconSkipBack,
   IconSkipForward,
+  IconTag,
   IconX,
 } from "../Icons";
 
 const NEXT_REPEAT: Record<RepeatMode, RepeatMode> = { off: "all", all: "one", one: "off" };
 const REPEAT_LABEL: Record<RepeatMode, string> = { off: "no", all: "todas", one: "una" };
 
-function VinylProgress() {
-  const { seek } = usePlayer();
-  const { currentTime, duration } = usePlayerTime();
-  const percent = duration > 0 ? (currentTime / duration) * 100 : 0;
-  return (
-    <div className="vinyl-progress">
-      <input
-        type="range"
-        className="slider"
-        min={0}
-        max={duration || 1}
-        step="any"
-        value={Math.min(currentTime, duration || 1)}
-        onChange={(e) => seek(Number(e.target.value))}
-        style={{ "--fill": `${percent}%` } as React.CSSProperties}
-        aria-label="Avance de la canción"
-        aria-valuetext={`${formatTime(currentTime)} de ${formatTime(duration)}`}
-      />
-      <div className="vinyl-times">
-        <span>{formatTime(currentTime)}</span>
-        <span>{formatTime(duration)}</span>
-      </div>
-    </div>
-  );
-}
-
 export default function VinylMode() {
   const p = usePlayer();
-  const { setFavorite } = useLibrary();
-  const { isMobile, setShowSleepTimer } = useSettings();
+  const { library, setFavorite } = useLibrary();
+  const {
+    isMobile,
+    visualizerEnabled,
+    setShowSleepTimer,
+    setShowDriveMode,
+    setInfoTrackId,
+    setBookletTrackId,
+    setMoodTrackId,
+  } = useSettings();
   const [showLyrics, setShowLyrics] = useState(false);
+  const [waveform, setWaveform] = useState<number[] | null>(null);
   const touchStartX = useRef<number | null>(null);
   const touchStartY = useRef<number | null>(null);
 
   const track = p.currentTrack;
+  const altVersions = useMemo(
+    () => (track ? findAlternateVersions(track, library?.tracks ?? []) : []),
+    [track, library?.tracks]
+  );
+
   if (!p.showVinyl || !track) return null;
+
+  const specs = formatAudioSpecs(track);
+  const lossless = isLosslessTrack(track);
+
+  const bgStyle = p.ambientColor
+    ? ({
+        background: `radial-gradient(circle at 50% 38%, rgba(${p.ambientColor.r}, ${p.ambientColor.g}, ${p.ambientColor.b}, 0.72), var(--bg-deep) 74%)`,
+      } as React.CSSProperties)
+    : undefined;
 
   const onTouchStart = (e: React.TouchEvent) => {
     const t = e.touches[0];
@@ -89,6 +91,7 @@ export default function VinylMode() {
   return (
     <div
       className="vinyl-view"
+      style={bgStyle}
       onTouchStart={!showLyrics ? onTouchStart : undefined}
       onTouchEnd={!showLyrics ? onTouchEnd : undefined}
     >
@@ -102,6 +105,38 @@ export default function VinylMode() {
           {isMobile ? <IconChevronDown /> : <IconX />}
         </button>
         <div className="vinyl-topbar-actions">
+          <button
+            className="vinyl-tool-btn"
+            onClick={() => setBookletTrackId(track.id)}
+            aria-label="Librillo del disco"
+            title="Librillo del disco"
+          >
+            <IconImage />
+          </button>
+          <button
+            className="vinyl-tool-btn"
+            onClick={() => setMoodTrackId(track.id)}
+            aria-label="Etiquetas de ánimo"
+            title="Etiquetas de ánimo"
+          >
+            <IconTag />
+          </button>
+          <button
+            className="vinyl-tool-btn"
+            onClick={() => setInfoTrackId(track.id)}
+            aria-label="Ficha técnica y versiones"
+            title="Ficha técnica"
+          >
+            <IconInfo />
+          </button>
+          <button
+            className="vinyl-tool-btn"
+            onClick={() => setShowDriveMode(true)}
+            aria-label="Modo conducción"
+            title="Modo conducción"
+          >
+            <IconCar />
+          </button>
           <button
             className={`vinyl-tool-btn${showLyrics ? " active" : ""}`}
             onClick={() => setShowLyrics(!showLyrics)}
@@ -141,6 +176,9 @@ export default function VinylMode() {
           onClick={p.togglePlay}
           aria-label={p.isPlaying ? "Pausar canción" : "Reproducir canción"}
         >
+          {visualizerEnabled && (
+            <AudioVisualizer isPlaying={p.isPlaying} waveform={waveform} />
+          )}
           <div className="vinyl-spin">
             <svg className="vinyl-petals" viewBox="-72 -72 144 144" aria-hidden="true">
               <Petals count={18} inner={42} outer={71} width={6.5} />
@@ -158,14 +196,38 @@ export default function VinylMode() {
       <div className="vinyl-info">
         <h3>{track.title}</h3>
         <p>{track.artist} — {track.album}</p>
+        {(specs || lossless) && (
+          <div className="vinyl-meta-row">
+            {lossless && <span className="lossless-badge">Lossless</span>}
+            {specs && <span>{specs}</span>}
+          </div>
+        )}
       </div>
+
+      {altVersions.length > 0 && !showLyrics && (
+        <div className="vinyl-alt-versions">
+          {altVersions.slice(0, 3).map((alt) => (
+            <button
+              key={alt.id}
+              className="alt-version-chip"
+              onClick={() => p.playTrack(alt)}
+            >
+              Otra versión: {alt.album}
+            </button>
+          ))}
+        </div>
+      )}
 
       {track.dedication && !showLyrics && (
         <div className="vinyl-dedication">{track.dedication}</div>
       )}
 
       <div className="vinyl-controls-wrap">
-        <VinylProgress />
+        <WaveformSeekbar
+          trackId={track.id}
+          fallbackDuration={track.durationSecs}
+          onWaveformLoaded={setWaveform}
+        />
         <div className="vinyl-buttons">
           <button
             className={p.shuffle ? "active-toggle" : ""}

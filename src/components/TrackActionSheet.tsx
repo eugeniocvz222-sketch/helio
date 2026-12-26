@@ -4,7 +4,17 @@ import type { Track } from "../types";
 import { useLibrary } from "../context/LibraryContext";
 import { usePlayer } from "../context/PlayerContext";
 import { useSettings } from "../context/SettingsContext";
-import { IconHeart, IconMessage, IconPlayNext, IconPlusCircle, IconQueue, IconX } from "../Icons";
+import {
+  IconHeart,
+  IconImage,
+  IconInfo,
+  IconMessage,
+  IconPlayNext,
+  IconPlusCircle,
+  IconQueue,
+  IconTag,
+  IconX,
+} from "../Icons";
 
 interface Props {
   track: Track;
@@ -16,7 +26,7 @@ interface Props {
 export default function TrackActionSheet({ track, onClose, onEditDedication, onAddToPlaylist }: Props) {
   const { setFavorite } = useLibrary();
   const { playNext, addToQueue } = usePlayer();
-  const { giftMode } = useSettings();
+  const { giftMode, setInfoTrackId, setMoodTrackId, setBookletTrackId } = useSettings();
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -76,6 +86,33 @@ export default function TrackActionSheet({ track, onClose, onEditDedication, onA
             }}
           >
             <IconPlusCircle /> <span>Agregar a playlist</span>
+          </button>
+          <button
+            className="sheet-item"
+            onClick={() => {
+              onClose();
+              setMoodTrackId(track.id);
+            }}
+          >
+            <IconTag /> <span>Etiquetas de ánimo</span>
+          </button>
+          <button
+            className="sheet-item"
+            onClick={() => {
+              onClose();
+              setInfoTrackId(track.id);
+            }}
+          >
+            <IconInfo /> <span>Ficha técnica y versiones</span>
+          </button>
+          <button
+            className="sheet-item"
+            onClick={() => {
+              onClose();
+              setBookletTrackId(track.id);
+            }}
+          >
+            <IconImage /> <span>Librillo del disco</span>
           </button>
           {!giftMode && (
             <button

@@ -10,23 +10,25 @@ Set-Location $repoRoot
 
 Write-Host "==> Actualizando versión a $Version..." -ForegroundColor Yellow
 
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
 # package.json
 $pkgPath = Join-Path $repoRoot "package.json"
 $pkg = Get-Content $pkgPath -Raw
 $pkg = [regex]::Replace($pkg, '("version"\s*:\s*")\d+\.\d+\.\d+(")', "`${1}$Version`${2}", 1)
-Set-Content $pkgPath $pkg -NoNewline -Encoding UTF8
+[System.IO.File]::WriteAllText($pkgPath, $pkg, $utf8NoBom)
 
 # src-tauri/Cargo.toml
 $cargoPath = Join-Path $repoRoot "src-tauri\Cargo.toml"
 $cargo = Get-Content $cargoPath -Raw
 $cargo = [regex]::Replace($cargo, '(?m)^(version\s*=\s*")\d+\.\d+\.\d+(")', "`${1}$Version`${2}", 1)
-Set-Content $cargoPath $cargo -NoNewline -Encoding UTF8
+[System.IO.File]::WriteAllText($cargoPath, $cargo, $utf8NoBom)
 
 # src-tauri/tauri.conf.json
 $confPath = Join-Path $repoRoot "src-tauri\tauri.conf.json"
 $conf = Get-Content $confPath -Raw
 $conf = [regex]::Replace($conf, '("version"\s*:\s*")\d+\.\d+\.\d+(")', "`${1}$Version`${2}", 1)
-Set-Content $confPath $conf -NoNewline -Encoding UTF8
+[System.IO.File]::WriteAllText($confPath, $conf, $utf8NoBom)
 
 # Incrementar versionCode en tauri.properties si existe
 $tauriPropsPath = Join-Path $repoRoot "src-tauri\gen\android\app\tauri.properties"
@@ -37,7 +39,7 @@ if (Test-Path $tauriPropsPath) {
     $props = [regex]::Replace($props, 'tauri\.android\.versionCode=\d+', "tauri.android.versionCode=$nextCode")
   }
   $props = [regex]::Replace($props, 'tauri\.android\.versionName=[^\r\n]+', "tauri.android.versionName=$Version")
-  Set-Content $tauriPropsPath $props -NoNewline -Encoding UTF8
+  [System.IO.File]::WriteAllText($tauriPropsPath, $props, $utf8NoBom)
   Write-Host "    tauri.properties actualizado (versionCode=$nextCode, versionName=$Version)"
 }
 

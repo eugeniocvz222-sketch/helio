@@ -1,6 +1,6 @@
 use crate::{
     db,
-    models::{BackupData, ImportSummary, Library, ScanProgress},
+    models::{BackupData, ImportSummary, Library, LyricsSearchHit, ScanProgress},
     scanner,
 };
 use rusqlite::Connection;
@@ -350,6 +350,234 @@ pub fn get_lyrics(track_id: i64, state: State<'_, AppState>) -> Result<Option<St
     Ok(read_lyrics_for_path(&abs))
 }
 
+/// Carpeta y ruta absoluta de una pista presente (sin mantener el candado después).
+fn track_abs_path(state: &AppState, track_id: i64) -> Result<Option<PathBuf>, String> {
+    let mut s = state.inner.lock().map_err(|_| lock_error())?;
+    if s.conn.is_none() {
+        library_locked(&mut s, &state.config_path, None)?;
+    }
+    let folder = s
+        .folder
+        .clone()
+        .ok_or("Primero elige una carpeta de música.")?;
+    let conn = s
+        .conn
+        .as_ref()
+        .ok_or("Primero elige una carpeta de música.")?;
+    Ok(db::track_relative_path(conn, track_id)?
+        .map(|rel| folder.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))))
+}
+
+/// Minúsculas, sin tildes ni diéresis (á→a, ñ→n, ü→u...) y sin espacios a los lados.
+pub fn normalize_search(s: &str) -> String {
+    s.trim()
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ä' | 'ã' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ñ' => 'n',
+            'ç' => 'c',
+            other => other,
+        })
+        .collect()
+}
+
+/// Quita las marcas de tiempo `[mm:ss.xx]` de una línea LRC. Las líneas de metadatos
+/// (`[ar:...]`, `[ti:...]`, `[offset:...]`) devuelven cadena vacía.
+pub fn strip_lrc_timestamps(line: &str) -> String {
+    let mut rest = line.trim();
+    while let Some(inner_end) = rest.strip_prefix('[').and_then(|r| r.find(']')) {
+        let tag = &rest[1..=inner_end];
+        let is_time = tag
+            .split_once(':')
+            .is_some_and(|(m, s)| {
+                !m.is_empty()
+                    && m.chars().all(|c| c.is_ascii_digit())
+                    && !s.is_empty()
+                    && s.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ':')
+            });
+        if is_time {
+            rest = rest[inner_end + 2..].trim_start();
+            continue;
+        }
+        let is_meta = tag.split_once(':').is_some_and(|(k, _)| {
+            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphabetic())
+        });
+        if is_meta {
+            return String::new();
+        }
+        break;
+    }
+    rest.trim().to_owned()
+}
+
+const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp"];
+const PREFERRED_COVER_NAMES: &[&str] = &[
+    "cover",
+    "folder",
+    "front",
+    "front_cover",
+    "album",
+    "artwork",
+    "caratula",
+    "portada",
+];
+
+/// Imágenes junto al audio: primero los nombres típicos de portada (en ese orden),
+/// luego el resto alfabéticamente.
+pub fn list_album_images(audio_path: &Path) -> Vec<String> {
+    let Some(dir) = audio_path.parent() else {
+        return vec![];
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return vec![];
+    };
+    let mut images: Vec<(usize, String, PathBuf)> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .filter(|p| {
+            p.extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| IMAGE_EXTS.iter().any(|e| x.eq_ignore_ascii_case(e)))
+        })
+        .map(|p| {
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let rank = PREFERRED_COVER_NAMES
+                .iter()
+                .position(|n| *n == stem)
+                .unwrap_or(PREFERRED_COVER_NAMES.len());
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            (rank, name, p)
+        })
+        .collect();
+    images.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    images.into_iter().map(|(_, _, p)| clean_path(&p)).collect()
+}
+
+/// Busca `query` (ya normalizada) en las letras `.lrc`/`.txt` de las pistas.
+pub fn search_lyrics_in(tracks: &[(i64, PathBuf)], query: &str, limit: usize) -> Vec<LyricsSearchHit> {
+    let mut hits = Vec::new();
+    for (id, path) in tracks {
+        if hits.len() >= limit {
+            break;
+        }
+        let Some(text) = read_lyrics_for_path(path) else {
+            continue;
+        };
+        for raw in text.lines() {
+            let line = strip_lrc_timestamps(raw);
+            if line.is_empty() {
+                continue;
+            }
+            if normalize_search(&line).contains(query) {
+                let snippet: String = line.chars().take(160).collect();
+                hits.push(LyricsSearchHit {
+                    track_id: *id,
+                    snippet,
+                });
+                break;
+            }
+        }
+    }
+    hits
+}
+
+#[tauri::command(async)]
+pub fn set_track_moods(
+    track_id: i64,
+    moods: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    with_conn(&state, |c| db::set_track_moods(c, track_id, &moods))
+}
+
+#[tauri::command(async)]
+pub fn get_album_images(track_id: i64, state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    Ok(track_abs_path(&state, track_id)?
+        .map(|abs| list_album_images(&abs))
+        .unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn get_waveform(
+    track_id: i64,
+    bins: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<f32>, String> {
+    let wanted = bins.unwrap_or(64);
+    if let Some(cache) = with_conn(&state, |c| db::get_waveform_cache(c, track_id))?
+        && cache.len() == wanted
+    {
+        return Ok(cache);
+    }
+    let abs = track_abs_path(&state, track_id)?.ok_or("No se encontró la pista.")?;
+    let peaks = tauri::async_runtime::spawn_blocking(move || scanner::compute_waveform(&abs, wanted))
+        .await
+        .map_err(|e| format!("No se pudo calcular la forma de onda: {e}"))??;
+    with_conn(&state, |c| db::save_waveform_cache(c, track_id, &peaks))?;
+    Ok(peaks)
+}
+
+pub fn sanitize_peaks(peaks: &[f32]) -> Result<Vec<f32>, String> {
+    if !(scanner::WAVEFORM_MIN_BINS..=scanner::WAVEFORM_MAX_BINS).contains(&peaks.len()) {
+        return Err(format!(
+            "La forma de onda debe tener entre {} y {} valores.",
+            scanner::WAVEFORM_MIN_BINS,
+            scanner::WAVEFORM_MAX_BINS
+        ));
+    }
+    Ok(peaks
+        .iter()
+        .map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
+        .collect())
+}
+
+#[tauri::command(async)]
+pub fn save_waveform(
+    track_id: i64,
+    peaks: Vec<f32>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let peaks = sanitize_peaks(&peaks)?;
+    with_conn(&state, |c| db::save_waveform_cache(c, track_id, &peaks))
+}
+
+#[tauri::command]
+pub async fn search_lyrics(
+    query: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<LyricsSearchHit>, String> {
+    let q = normalize_search(&query);
+    if q.chars().count() < 2 {
+        return Ok(vec![]);
+    }
+    let tracks = {
+        let mut s = state.inner.lock().map_err(|_| lock_error())?;
+        if s.conn.is_none() {
+            library_locked(&mut s, &state.config_path, None)?;
+        }
+        match (&s.folder, &s.conn) {
+            (Some(folder), Some(conn)) => db::present_track_paths(conn, folder)?,
+            _ => return Ok(vec![]),
+        }
+    };
+    tauri::async_runtime::spawn_blocking(move || search_lyrics_in(&tracks, &q, 40))
+        .await
+        .map_err(|e| format!("No se pudo buscar en las letras: {e}"))
+}
+
 #[tauri::command(async)]
 pub fn export_backup(state: State<'_, AppState>) -> Result<String, String> {
     let data = with_conn(&state, |c| db::export_backup(c))?;
@@ -440,5 +668,81 @@ mod tests {
         let txt = d.path().join("cancion.txt");
         std::fs::write(&txt, "Letra plana").unwrap();
         assert_eq!(read_lyrics_for_path(&mp3).as_deref(), Some("Letra plana"));
+    }
+
+    #[test]
+    fn normalize_search_strips_spanish_accents() {
+        assert_eq!(normalize_search("  CORAZÓN Niño Pingüino  "), "corazon nino pinguino");
+        assert_eq!(normalize_search("ÁÉÍÓÚ àèìòù âêîôû Ñ"), "aeiou aeiou aeiou n");
+    }
+
+    #[test]
+    fn strips_lrc_tags() {
+        assert_eq!(strip_lrc_timestamps("[00:12.34] Hola mundo"), "Hola mundo");
+        assert_eq!(strip_lrc_timestamps("[01:02.03][01:30.00]Coro"), "Coro");
+        assert_eq!(strip_lrc_timestamps("[ar:Artista]"), "");
+        assert_eq!(strip_lrc_timestamps("[ti: Canción]"), "");
+        assert_eq!(strip_lrc_timestamps("Línea sin tiempo"), "Línea sin tiempo");
+        assert_eq!(strip_lrc_timestamps("[00:05]"), "");
+    }
+
+    #[test]
+    fn album_images_cover_first_then_alphabetical() {
+        let d = tempfile::tempdir().unwrap();
+        let audio = d.path().join("cancion.mp3");
+        std::fs::write(&audio, b"").unwrap();
+        for n in ["zeta.png", "Back.jpg", "Cover.JPG", "folder.webp", "notas.txt", "alfa.jpeg"] {
+            std::fs::write(d.path().join(n), b"x").unwrap();
+        }
+        let names: Vec<String> = list_album_images(&audio)
+            .iter()
+            .map(|p| {
+                assert!(!p.starts_with(r"\\?\"));
+                Path::new(p).file_name().unwrap().to_string_lossy().into_owned()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec!["Cover.JPG", "folder.webp", "alfa.jpeg", "Back.jpg", "zeta.png"]
+        );
+    }
+
+    #[test]
+    fn search_lyrics_matches_accent_insensitive() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a.mp3");
+        let b = d.path().join("b.flac");
+        let c = d.path().join("c.mp3");
+        for p in [&a, &b, &c] {
+            std::fs::write(p, b"").unwrap();
+        }
+        std::fs::write(
+            d.path().join("a.lrc"),
+            "[ar:Corazón]\n[00:01.00] Primera línea\n[00:05.00] Mi corazón late\n",
+        )
+        .unwrap();
+        std::fs::write(d.path().join("b.txt"), "Sin coincidencias\nCORAZON EN MAYÚSCULAS\n").unwrap();
+        let tracks = vec![(1, a), (2, b), (3, c)];
+        let q = normalize_search("Corazón");
+        let hits = search_lyrics_in(&tracks, &q, 40);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].track_id, 1);
+        assert_eq!(hits[0].snippet, "Mi corazón late");
+        assert_eq!(hits[1].track_id, 2);
+        assert_eq!(hits[1].snippet, "CORAZON EN MAYÚSCULAS");
+        assert_eq!(search_lyrics_in(&tracks, &q, 1).len(), 1);
+        assert!(search_lyrics_in(&tracks, &normalize_search("nada así"), 40).is_empty());
+    }
+
+    #[test]
+    fn peaks_are_validated() {
+        assert!(sanitize_peaks(&[0.5; 15]).is_err());
+        assert!(sanitize_peaks(&[0.5; 129]).is_err());
+        let mut v = vec![0.5f32; 16];
+        v[0] = 2.0;
+        v[1] = -1.0;
+        v[2] = f32::NAN;
+        let out = sanitize_peaks(&v).unwrap();
+        assert_eq!(&out[..4], &[1.0, 0.0, 0.0, 0.5]);
     }
 }
