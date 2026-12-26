@@ -1,6 +1,11 @@
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import type { Library, Playlist, Track } from "./types";
+import type { ImportSummary, Library, Playlist, ScanProgress, Track } from "./types";
+
+export function isAndroid(): boolean {
+  return isTauri() && /Android/i.test(navigator.userAgent);
+}
 
 // Unico punto de contacto con Rust. Contrato completo en CONTRATO.md.
 // Los errores llegan como string en español, listos para mostrar.
@@ -16,6 +21,11 @@ export interface Api {
   renamePlaylist(playlistId: number, name: string): Promise<void>;
   deletePlaylist(playlistId: number): Promise<void>;
   setPlaylistTracks(playlistId: number, trackIds: number[]): Promise<void>;
+  getLyrics(trackId: number): Promise<string | null>;
+  exportBackup(): Promise<string>;
+  importBackup(json: string): Promise<ImportSummary>;
+  listSuggestedFolders(): Promise<string[]>;
+  onScanProgress(cb: (progress: ScanProgress) => void): Promise<() => void>;
   fileUrl(path: string): string;
 }
 
@@ -31,6 +41,11 @@ const tauriApi: Api = {
   deletePlaylist: (playlistId) => invoke("delete_playlist", { playlistId }),
   setPlaylistTracks: (playlistId, trackIds) =>
     invoke("set_playlist_tracks", { playlistId, trackIds }),
+  getLyrics: (trackId) => invoke("get_lyrics", { trackId }),
+  exportBackup: () => invoke("export_backup"),
+  importBackup: (json) => invoke("import_backup", { json }),
+  listSuggestedFolders: () => invoke("list_suggested_folders"),
+  onScanProgress: (cb) => listen<ScanProgress>("scan-progress", (e) => cb(e.payload)),
   fileUrl: (path) => convertFileSrc(path),
 };
 
@@ -82,6 +97,28 @@ function createMockApi(): Api {
     renamePlaylist: async (id, name) => { playlists.find((p) => p.id === id)!.name = name; },
     deletePlaylist: async (id) => { playlists = playlists.filter((p) => p.id !== id); },
     setPlaylistTracks: async (id, trackIds) => { playlists.find((p) => p.id === id)!.trackIds = [...trackIds]; },
+    getLyrics: async (trackId) =>
+      trackId === 1
+        ? "[00:00.00] Girasoles bajo la nieve\n[00:01.50] Cada nota guarda un recuerdo\n[00:03.00] Escucha esta canción despacio\n[00:04.20] Hecha para ti con cariño"
+        : null,
+    exportBackup: async () =>
+      JSON.stringify(
+        {
+          version: 1,
+          tracks: tracks
+            .filter((t) => t.favorite || t.dedication)
+            .map((t) => ({ path: `mock/${t.id}.wav`, favorite: t.favorite, dedication: t.dedication })),
+          playlists: playlists.map((p) => ({
+            name: p.name,
+            trackPaths: p.trackIds.map((id) => `mock/${id}.wav`),
+          })),
+        },
+        null,
+        2
+      ),
+    importBackup: async () => ({ matchedTracks: 1, importedPlaylists: 1 }),
+    listSuggestedFolders: async () => ["C:\\Musica"],
+    onScanProgress: async () => () => {},
     fileUrl: (path) => path,
   };
 }

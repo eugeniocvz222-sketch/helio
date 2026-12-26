@@ -5,7 +5,7 @@ import { plural } from "../utils";
 import Modal from "./Modal";
 import TrackRow from "./TrackRow";
 import { TrackListHeader } from "./TrackList";
-import { IconArrowLeft, IconChevronDown, IconChevronUp, IconTrash, IconX } from "../Icons";
+import { IconArrowLeft, IconChevronDown, IconChevronUp, IconShuffle, IconTrash, IconX } from "../Icons";
 
 interface Props {
   playlistId: number;
@@ -14,7 +14,7 @@ interface Props {
 
 export default function PlaylistView({ playlistId, onBack }: Props) {
   const { playlists, setPlaylistTracks, deletePlaylist, getTrack } = useLibrary();
-  const { playTrack } = usePlayer();
+  const { playTrack, playShuffled } = usePlayer();
   const [confirming, setConfirming] = useState(false);
 
   const pl = playlists.find((p) => p.id === playlistId);
@@ -47,6 +47,9 @@ export default function PlaylistView({ playlistId, onBack }: Props) {
           <div className="detail-actions">
             <button className="btn-primary" disabled={tracks.length === 0} onClick={() => playTrack(tracks[0], tracks)}>
               Reproducir todo
+            </button>
+            <button className="btn-secondary" disabled={tracks.length === 0} onClick={() => playShuffled(tracks)}>
+              <IconShuffle /> Aleatorio
             </button>
             <button className="icon-btn" onClick={() => setConfirming(true)} aria-label="Borrar playlist" title="Borrar playlist">
               <IconTrash />

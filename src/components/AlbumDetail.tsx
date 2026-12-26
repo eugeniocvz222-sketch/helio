@@ -4,7 +4,7 @@ import type { Track } from "../types";
 import { plural } from "../utils";
 import DefaultCover from "./DefaultCover";
 import TrackList from "./TrackList";
-import { IconArrowLeft } from "../Icons";
+import { IconArrowLeft, IconShuffle } from "../Icons";
 
 interface AlbumGroup {
   artist: string;
@@ -20,7 +20,7 @@ interface Props {
 }
 
 export default function AlbumDetail({ group, onBack, onArtist }: Props) {
-  const { playTrack } = usePlayer();
+  const { playTrack, playShuffled } = usePlayer();
   const sorted = [...group.tracks].sort(
     (a, b) => (a.discNumber ?? 0) - (b.discNumber ?? 0) || (a.trackNumber ?? 0) - (b.trackNumber ?? 0)
   );
@@ -51,15 +51,24 @@ export default function AlbumDetail({ group, onBack, onArtist }: Props) {
           </p>
           {year && <p className="meta">{year}</p>}
           <p className="meta">{plural(sorted.length, "canción", "canciones")}</p>
-          <button
-            className="btn-primary"
-            style={{ marginTop: 12 }}
-            onClick={() => {
-              if (sorted.length > 0) playTrack(sorted[0], sorted);
-            }}
-          >
-            Reproducir todo
-          </button>
+          <div className="detail-actions">
+            <button
+              className="btn-primary"
+              disabled={sorted.length === 0}
+              onClick={() => {
+                if (sorted.length > 0) playTrack(sorted[0], sorted);
+              }}
+            >
+              Reproducir todo
+            </button>
+            <button
+              className="btn-secondary"
+              disabled={sorted.length === 0}
+              onClick={() => playShuffled(sorted)}
+            >
+              <IconShuffle /> Aleatorio
+            </button>
+          </div>
         </div>
       </div>
       <TrackList tracks={sorted} queue={sorted} showDedicationEditor />

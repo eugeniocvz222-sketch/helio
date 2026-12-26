@@ -26,3 +26,27 @@ export interface Playlist {
   name: string;
   trackIds: number[];
 }
+
+export interface ScanProgress {
+  current: number;
+  total: number;
+}
+
+export interface ImportSummary {
+  matchedTracks: number;
+  importedPlaylists: number;
+}
+
+export interface LyricLine {
+  /** Tiempo en segundos; null para texto plano sin marcas. */
+  time: number | null;
+  text: string;
+}
+
+export type SleepTimerMode = "off" | "timed" | "end_of_track";
+
+export interface SleepTimerState {
+  mode: SleepTimerMode;
+  /** Timestamp epoch ms cuando termina el temporizador (si mode === "timed"). */
+  endsAt: number | null;
+}

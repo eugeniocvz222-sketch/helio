@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { usePlayer } from "../context/PlayerContext";
-import { IconPlay } from "../Icons";
+import { useSettings } from "../context/SettingsContext";
+import { IconPlay, IconSettings, IconShuffle } from "../Icons";
 import type { Track } from "../types";
 import { plural } from "../utils";
 import AlbumGrid from "./AlbumGrid";
@@ -14,7 +15,8 @@ interface HomeViewProps {
 
 /** Vista de inicio: la biblioteca como un álbum de recuerdos. */
 export default function HomeView({ tracks, onAlbum, onArtist }: HomeViewProps) {
-  const { playTrack, closeDedication } = usePlayer();
+  const { playTrack, playShuffled, closeDedication } = usePlayer();
+  const { isMobile, setShowSettings } = useSettings();
   // Cada visita al inicio muestra una dedicatoria al azar.
   const [pick] = useState(Math.random);
 
@@ -48,11 +50,27 @@ export default function HomeView({ tracks, onAlbum, onArtist }: HomeViewProps) {
     <div>
       <header className="home-header">
         <div className="home-title">
-          <h2>Tu biblioteca</h2>
+          <div className="home-title-row">
+            <h2>Tu biblioteca</h2>
+            {isMobile && (
+              <button
+                className="home-settings-btn"
+                onClick={() => setShowSettings(true)}
+                aria-label="Ajustes"
+              >
+                <IconSettings />
+              </button>
+            )}
+          </div>
           <p>
             {plural(tracks.length, "canción", "canciones")}, {plural(artistCounts.size, "artista")},{" "}
             {plural(new Set(tracks.map((t) => `${t.artist}|||${t.album}`)).size, "disco")}
           </p>
+          <div className="home-cta-row">
+            <button className="btn-secondary" onClick={() => playShuffled(tracks)}>
+              <IconShuffle /> Aleatorio
+            </button>
+          </div>
         </div>
         {noted && (
           <div className="home-note">

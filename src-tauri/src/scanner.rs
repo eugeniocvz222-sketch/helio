@@ -10,9 +10,24 @@ use std::{
 };
 use walkdir::WalkDir;
 
-const AUDIO: &[&str] = &["mp3", "m4a", "aac", "flac", "wav", "ogg", "opus"];
+pub const AUDIO_EXTS: &[&str] = &["mp3", "m4a", "aac", "flac", "wav", "ogg", "opus"];
 
+pub fn is_audio_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|x| AUDIO_EXTS.iter().any(|a| x.eq_ignore_ascii_case(a)))
+}
+
+#[cfg(test)]
 pub fn scan(root: &Path, old: &[ExistingTrack]) -> Result<ScanResult, String> {
+    scan_with_progress(root, old, |_, _| {})
+}
+
+pub fn scan_with_progress<F: FnMut(usize, usize)>(
+    root: &Path,
+    old: &[ExistingTrack],
+    mut on_progress: F,
+) -> Result<ScanResult, String> {
     if !root.is_dir() {
         return Err("La carpeta seleccionada no existe o no es una carpeta.".into());
     }
@@ -23,7 +38,7 @@ pub fn scan(root: &Path, old: &[ExistingTrack]) -> Result<ScanResult, String> {
     let cover_dir = root.join(".reproductor").join("covers");
     std::fs::create_dir_all(&cover_dir)
         .map_err(|e| format!("No se pudo preparar la carpeta de portadas: {e}"))?;
-    let mut found = Vec::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
     for entry in WalkDir::new(&root)
         .follow_links(false)
         .into_iter()
@@ -50,16 +65,26 @@ pub fn scan(root: &Path, old: &[ExistingTrack]) -> Result<ScanResult, String> {
         }) {
             continue;
         }
-        if !path
-            .extension()
-            .and_then(|x| x.to_str())
-            .is_some_and(|x| AUDIO.iter().any(|a| x.eq_ignore_ascii_case(a)))
-        {
+        if !is_audio_path(path) {
             continue;
         }
+        paths.push(path.to_path_buf());
+    }
+    let total = paths.len();
+    on_progress(0, total);
+    let mut found = Vec::with_capacity(total);
+    for (idx, path_buf) in paths.iter().enumerate() {
+        let path = path_buf.as_path();
+        let current = idx + 1;
+        let emit = current == 1 || current % 5 == 0 || current == total;
         let md = match std::fs::metadata(path) {
             Ok(x) => x,
-            Err(_) => continue,
+            Err(_) => {
+                if emit {
+                    on_progress(current, total);
+                }
+                continue;
+            }
         };
         let size = md.len();
         let modified_ns = md
@@ -74,7 +99,12 @@ pub fn scan(root: &Path, old: &[ExistingTrack]) -> Result<ScanResult, String> {
                 .map(|c| c.as_os_str().to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/"),
-            Err(_) => continue,
+            Err(_) => {
+                if emit {
+                    on_progress(current, total);
+                }
+                continue;
+            }
         };
         let previous = old_map
             .get(rel.as_str())
@@ -108,6 +138,9 @@ pub fn scan(root: &Path, old: &[ExistingTrack]) -> Result<ScanResult, String> {
                 });
         }
         found.push(item);
+        if emit {
+            on_progress(current, total);
+        }
     }
     Ok(ScanResult { tracks: found })
 }
@@ -202,22 +235,38 @@ fn display_artist(a: &str) -> &str {
 }
 
 fn local_cover(dir: &Path) -> Option<PathBuf> {
+    const EXTS: &[&str] = &["jpg", "jpeg", "png", "webp"];
+    const PREFERRED: &[&str] = &[
+        "cover",
+        "folder",
+        "front",
+        "front_cover",
+        "album",
+        "artwork",
+        "caratula",
+        "portada",
+    ];
     let entries = std::fs::read_dir(dir).ok()?;
+    let mut images: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
         let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        if ["jpg", "jpeg", "png"]
-            .iter()
-            .any(|e| ext.eq_ignore_ascii_case(e))
-            && ["cover", "folder", "front"]
-                .iter()
-                .any(|n| stem.eq_ignore_ascii_case(n))
-        {
-            return Some(p);
+        if EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if PREFERRED.iter().any(|n| stem.eq_ignore_ascii_case(n)) {
+                return Some(p);
+            }
+            images.push(p);
         }
     }
-    None
+    if images.len() == 1 {
+        images.pop()
+    } else {
+        None
+    }
 }
 fn save_cover(dir: &Path, bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
@@ -429,5 +478,73 @@ mod tests {
         assert!(db::library(&c, d.path()).unwrap()[0].dedication.is_none());
         db::delete_playlist(&c, p).unwrap();
         assert!(db::delete_playlist(&c, p).is_err());
+    }
+    #[test]
+    fn front_cover_and_single_image_fallback() {
+        let d1 = tempfile::tempdir().unwrap();
+        wav(&d1.path().join("a.wav"), 1);
+        std::fs::write(d1.path().join("Front_Cover.jpg"), b"img1").unwrap();
+        std::fs::write(d1.path().join("other.png"), b"img2").unwrap();
+        let r1 = scan(d1.path(), &[]).unwrap();
+        assert!(r1.tracks[0].cover_relative.is_some());
+
+        let d2 = tempfile::tempdir().unwrap();
+        wav(&d2.path().join("a.wav"), 1);
+        std::fs::write(d2.path().join("scan_unico.webp"), b"img3").unwrap();
+        let r2 = scan(d2.path(), &[]).unwrap();
+        assert!(r2.tracks[0].cover_relative.is_some());
+
+        let d3 = tempfile::tempdir().unwrap();
+        wav(&d3.path().join("a.wav"), 1);
+        std::fs::write(d3.path().join("uno.jpg"), b"img4").unwrap();
+        std::fs::write(d3.path().join("dos.jpg"), b"img5").unwrap();
+        let r3 = scan(d3.path(), &[]).unwrap();
+        assert!(r3.tracks[0].cover_relative.is_none());
+    }
+    #[test]
+    fn scan_reports_progress() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..7 {
+            wav(&d.path().join(format!("{i}.wav")), 1);
+        }
+        let mut events = Vec::new();
+        let r = scan_with_progress(d.path(), &[], |cur, tot| events.push((cur, tot))).unwrap();
+        assert_eq!(r.tracks.len(), 7);
+        assert_eq!(events.first().copied(), Some((0, 7)));
+        assert_eq!(events.last().copied(), Some((7, 7)));
+        assert!(events.len() >= 3);
+    }
+    #[test]
+    fn backup_round_trip_restores_data() {
+        let d1 = tempfile::tempdir().unwrap();
+        wav(&d1.path().join("a.wav"), 1);
+        wav(&d1.path().join("b.wav"), 1);
+        let mut c1 = db::open(d1.path()).unwrap();
+        rescan(d1.path(), &mut c1);
+        let t1 = db::library(&c1, d1.path()).unwrap();
+        let (ia, ib) = (t1[0].id, t1[1].id);
+        db::set_favorite(&c1, ia, true).unwrap();
+        db::set_dedication(&c1, ia, Some("Te quiero")).unwrap();
+        let pl = db::create_playlist(&c1, "Favoritas viaje").unwrap();
+        db::set_playlist_tracks(&mut c1, pl.id, &[ib, ia]).unwrap();
+        let backup = db::export_backup(&c1).unwrap();
+        let json = serde_json::to_string(&backup).unwrap();
+
+        let d2 = tempfile::tempdir().unwrap();
+        wav(&d2.path().join("a.wav"), 1);
+        wav(&d2.path().join("b.wav"), 1);
+        let mut c2 = db::open(d2.path()).unwrap();
+        rescan(d2.path(), &mut c2);
+        let parsed: crate::models::BackupData = serde_json::from_str(&json).unwrap();
+        let summary = db::import_backup(&mut c2, &parsed).unwrap();
+        assert_eq!(summary.matched_tracks, 1);
+        assert_eq!(summary.imported_playlists, 1);
+        let t2 = db::library(&c2, d2.path()).unwrap();
+        assert!(t2[0].favorite);
+        assert_eq!(t2[0].dedication.as_deref(), Some("Te quiero"));
+        let pls = db::list_playlists(&c2).unwrap();
+        assert_eq!(pls.len(), 1);
+        assert_eq!(pls[0].name, "Favoritas viaje");
+        assert_eq!(pls[0].track_ids, vec![t2[1].id, t2[0].id]);
     }
 }

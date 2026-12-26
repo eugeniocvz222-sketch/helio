@@ -1,5 +1,9 @@
-use crate::models::{ExistingTrack, Playlist, ScannedTrack, Track};
-use rusqlite::{Connection, params};
+use crate::models::{
+    BackupData, BackupPlaylist, BackupTrack, ExistingTrack, ImportSummary, Playlist, ScannedTrack,
+    Track,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub fn open(root: &Path) -> Result<Connection, String> {
@@ -252,4 +256,146 @@ pub fn set_dedication(conn: &Connection, id: i64, text: Option<&str>) -> Result<
         return Err("No se encontró la pista.".into());
     }
     Ok(())
+}
+
+pub fn track_relative_path(conn: &Connection, id: i64) -> Result<Option<String>, String> {
+    conn.query_row("SELECT path FROM tracks WHERE id=?1 AND present=1", [id], |r| {
+        r.get(0)
+    })
+    .optional()
+    .map_err(db_error)
+}
+
+pub fn export_backup(conn: &Connection) -> Result<BackupData, String> {
+    let mut stmt = conn
+        .prepare("SELECT path,favorite,dedication FROM tracks WHERE favorite=1 OR dedication IS NOT NULL ORDER BY path")
+        .map_err(db_error)?;
+    let tracks = stmt
+        .query_map([], |r| {
+            Ok(BackupTrack {
+                path: r.get(0)?,
+                favorite: r.get::<_, i64>(1)? != 0,
+                dedication: r.get(2)?,
+            })
+        })
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+
+    let mut pl_stmt = conn
+        .prepare("SELECT id,name FROM playlists ORDER BY name COLLATE NOCASE,id")
+        .map_err(db_error)?;
+    let pl_pairs = pl_stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+
+    let mut playlists = Vec::with_capacity(pl_pairs.len());
+    for (id, name) in pl_pairs {
+        let mut s = conn
+            .prepare("SELECT t.path FROM playlist_tracks pt JOIN tracks t ON t.id=pt.track_id WHERE pt.playlist_id=?1 ORDER BY pt.position")
+            .map_err(db_error)?;
+        let track_paths = s
+            .query_map([id], |r| r.get::<_, String>(0))
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        playlists.push(BackupPlaylist { name, track_paths });
+    }
+
+    Ok(BackupData {
+        version: 1,
+        tracks,
+        playlists,
+    })
+}
+
+pub fn import_backup(conn: &mut Connection, data: &BackupData) -> Result<ImportSummary, String> {
+    let tx = conn.transaction().map_err(db_error)?;
+    let mut path_to_id: HashMap<String, i64> = HashMap::new();
+    {
+        let mut s = tx
+            .prepare("SELECT id,path FROM tracks")
+            .map_err(db_error)?;
+        let rows = s
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(db_error)?;
+        for row in rows {
+            let (id, path) = row.map_err(db_error)?;
+            path_to_id.insert(path.replace('\\', "/").to_lowercase(), id);
+        }
+    }
+
+    let mut matched_tracks = 0usize;
+    for bt in &data.tracks {
+        let key = bt.path.replace('\\', "/").to_lowercase();
+        let Some(&track_id) = path_to_id.get(&key) else {
+            continue;
+        };
+        matched_tracks += 1;
+        if bt.favorite {
+            tx.execute("UPDATE tracks SET favorite=1 WHERE id=?1", [track_id])
+                .map_err(db_error)?;
+        }
+        if let Some(ref text) = bt.dedication {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && trimmed.chars().count() <= 2000 {
+                tx.execute(
+                    "UPDATE tracks SET dedication=?1 WHERE id=?2",
+                    params![trimmed, track_id],
+                )
+                .map_err(db_error)?;
+            }
+        }
+    }
+
+    let mut imported_playlists = 0usize;
+    for bp in &data.playlists {
+        let Ok(name) = validate_name(&bp.name) else {
+            continue;
+        };
+        let existing_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM playlists WHERE name=?1 COLLATE NOCASE ORDER BY id LIMIT 1",
+                [&name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let pl_id = match existing_id {
+            Some(id) => id,
+            None => {
+                tx.execute("INSERT INTO playlists(name) VALUES(?1)", [&name])
+                    .map_err(db_error)?;
+                tx.last_insert_rowid()
+            }
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut ids = Vec::new();
+        for p in &bp.track_paths {
+            let key = p.replace('\\', "/").to_lowercase();
+            if let Some(&tid) = path_to_id.get(&key)
+                && seen.insert(tid)
+            {
+                ids.push(tid);
+            }
+        }
+        tx.execute("DELETE FROM playlist_tracks WHERE playlist_id=?1", [pl_id])
+            .map_err(db_error)?;
+        for (pos, tid) in ids.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO playlist_tracks(playlist_id,track_id,position) VALUES(?1,?2,?3)",
+                params![pl_id, tid, pos as i64],
+            )
+            .map_err(db_error)?;
+        }
+        imported_playlists += 1;
+    }
+
+    tx.commit().map_err(db_error)?;
+    Ok(ImportSummary {
+        matched_tracks,
+        imported_playlists,
+    })
 }

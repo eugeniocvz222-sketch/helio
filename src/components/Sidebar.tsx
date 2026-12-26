@@ -32,7 +32,7 @@ interface Props {
 }
 
 export default function Sidebar({ view, playlistId, onNavigate: nav }: Props) {
-  const { playlists, loading, createPlaylist, renamePlaylist, deletePlaylist, rescan, chooseFolder } = useLibrary();
+  const { playlists, loading, scanProgress, createPlaylist, renamePlaylist, deletePlaylist, rescan, chooseFolder } = useLibrary();
   const [confirmDelete, setConfirmDelete] = useState<number | null>(null);
   const [renamingId, setRenamingId] = useState<number | null>(null);
   const [renameText, setRenameText] = useState("");
@@ -161,7 +161,14 @@ export default function Sidebar({ view, playlistId, onNavigate: nav }: Props) {
       <div className="sidebar-actions">
         <Sunflower className="sidebar-flower" />
         <button className="sidebar-action-btn" onClick={rescan} disabled={loading}>
-          <IconRefresh /> <span>{loading ? "Buscando…" : "Buscar canciones nuevas"}</span>
+          <IconRefresh />{" "}
+          <span>
+            {loading && scanProgress && scanProgress.total > 0
+              ? `Escaneando ${scanProgress.current}/${scanProgress.total}…`
+              : loading
+                ? "Buscando…"
+                : "Buscar canciones nuevas"}
+          </span>
         </button>
         <button className="sidebar-action-btn" onClick={chooseFolder} disabled={loading}>
           <IconFolderOpen /> <span>Cambiar carpeta</span>

@@ -1,4 +1,5 @@
 import type { CSSProperties } from "react";
+import { useSettings } from "../context/SettingsContext";
 
 // Se calcula una vez para que la nieve no salte cuando la pantalla se vuelve a pintar.
 const FLAKES = Array.from({ length: 45 }, () => {
@@ -18,9 +19,13 @@ const FLAKES = Array.from({ length: 45 }, () => {
 
 /** Nieve decorativa detrás del contenido. */
 export default function Snow() {
+  const { snowEnabled, isMobile } = useSettings();
+  if (!snowEnabled) return null;
+  const list = isMobile ? FLAKES.slice(0, 16) : FLAKES;
+
   return (
     <div className="snow" aria-hidden="true">
-      {FLAKES.map((style, i) => (
+      {list.map((style, i) => (
         <span key={i} style={style} />
       ))}
     </div>

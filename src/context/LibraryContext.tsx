@@ -1,14 +1,17 @@
-import { createContext, useContext, useState, useCallback, useEffect } from "react";
-import { api } from "../api";
-import type { Library, Playlist, Track } from "../types";
+import { createContext, useContext, useState, useCallback, useEffect, useMemo } from "react";
+import { api, isAndroid } from "../api";
+import { nativeAndroid } from "../nativeAndroid";
+import type { ImportSummary, Library, Playlist, ScanProgress, Track } from "../types";
 
 interface LibraryCtx {
   library: Library | null;
   loading: boolean;
   error: string | null;
   playlists: Playlist[];
+  scanProgress: ScanProgress | null;
   clearError: () => void;
   chooseFolder: () => Promise<void>;
+  selectFolderPath: (path: string) => Promise<void>;
   rescan: () => Promise<void>;
   setFavorite: (trackId: number, fav: boolean) => Promise<void>;
   /** false si no se pudo guardar. */
@@ -18,6 +21,8 @@ interface LibraryCtx {
   renamePlaylist: (id: number, name: string) => Promise<void>;
   deletePlaylist: (id: number) => Promise<void>;
   setPlaylistTracks: (id: number, ids: number[]) => Promise<void>;
+  exportBackup: () => Promise<string | undefined>;
+  importBackup: (json: string) => Promise<ImportSummary | undefined>;
   getTrack: (id: number) => Track | undefined;
 }
 
@@ -28,6 +33,7 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
 
   /** Ejecuta una accion y, si falla, muestra el error en lugar de perderlo. */
   const attempt = useCallback(async <T,>(action: () => Promise<T>): Promise<T | undefined> => {
@@ -40,9 +46,25 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void api.onScanProgress((progress) => {
+      if (active) setScanProgress(progress);
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
   const loadWith = useCallback(
     async (getter: () => Promise<Library>) => {
       setLoading(true);
+      setScanProgress(null);
       await attempt(async () => {
         const lib = await getter();
         const pls = lib.folder ? await api.listPlaylists() : [];
@@ -50,6 +72,7 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         setPlaylists(pls);
       });
       setLoading(false);
+      setScanProgress(null);
     },
     [attempt]
   );
@@ -58,7 +81,24 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     void loadWith(api.getLibrary);
   }, [loadWith]);
 
+  const selectFolderPath = useCallback(
+    async (path: string) => {
+      await loadWith(() => api.scanFolder(path));
+    },
+    [loadWith]
+  );
+
   const chooseFolder = useCallback(async () => {
+    if (isAndroid()) {
+      const picked = await attempt(() => nativeAndroid.pickFolderTree());
+      if (!picked || picked.cancelled) return;
+      if (!picked.path) {
+        setError("No se pudo obtener la ruta de la carpeta elegida. Prueba con una de las carpetas sugeridas.");
+        return;
+      }
+      await loadWith(() => api.scanFolder(picked.path!));
+      return;
+    }
     const path = await attempt(api.pickFolder);
     if (path) await loadWith(() => api.scanFolder(path));
   }, [attempt, loadWith]);
@@ -134,10 +174,29 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     [attempt]
   );
 
-  const getTrack = useCallback(
-    (id: number) => library?.tracks.find((t) => t.id === id),
+  const doExportBackup = useCallback(
+    () => attempt(() => api.exportBackup()),
+    [attempt]
+  );
+
+  const doImportBackup = useCallback(
+    (json: string) =>
+      attempt(async () => {
+        const summary = await api.importBackup(json);
+        const [lib, pls] = await Promise.all([api.getLibrary(), api.listPlaylists()]);
+        setLibrary(lib);
+        setPlaylists(pls);
+        return summary;
+      }),
+    [attempt]
+  );
+
+  const trackMap = useMemo(
+    () => new Map((library?.tracks ?? []).map((t) => [t.id, t] as const)),
     [library]
   );
+
+  const getTrack = useCallback((id: number) => trackMap.get(id), [trackMap]);
 
   return (
     <Ctx.Provider
@@ -146,8 +205,10 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         loading,
         error,
         playlists,
+        scanProgress,
         clearError: () => setError(null),
         chooseFolder,
+        selectFolderPath,
         rescan,
         setFavorite: doFav,
         setDedication: doDed,
@@ -155,6 +216,8 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         renamePlaylist: doRenamePl,
         deletePlaylist: doDeletePl,
         setPlaylistTracks: doSetPlTracks,
+        exportBackup: doExportBackup,
+        importBackup: doImportBackup,
         getTrack,
       }}
     >

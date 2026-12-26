@@ -2,6 +2,7 @@ import { api } from "../api";
 import { usePlayer, type RepeatMode } from "../context/PlayerContext";
 import { usePlayerTime } from "../context/PlayerTimeContext";
 import { useLibrary } from "../context/LibraryContext";
+import { useSettings } from "../context/SettingsContext";
 import { formatTime } from "../utils";
 import DefaultCover from "./DefaultCover";
 import {
@@ -17,6 +18,8 @@ import {
   IconHeart,
   IconQueue,
   IconVinyl,
+  IconMoon,
+  IconSettings,
 } from "../Icons";
 
 const NEXT_REPEAT: Record<RepeatMode, RepeatMode> = { off: "all", all: "one", one: "off" };
@@ -48,11 +51,79 @@ function Progress({ disabled }: { disabled: boolean }) {
   );
 }
 
+function MiniProgress() {
+  const { currentTime, duration } = usePlayerTime();
+  const percent = duration > 0 ? (currentTime / duration) * 100 : 0;
+  return (
+    <div className="mini-progress-track" aria-hidden="true">
+      <div className="mini-progress-fill" style={{ width: `${percent}%` }} />
+    </div>
+  );
+}
+
 export default function PlayerBar() {
   const p = usePlayer();
   const { setFavorite } = useLibrary();
+  const { isMobile, setShowSleepTimer, setShowSettings } = useSettings();
   const track = p.currentTrack;
   const muted = p.volume === 0;
+
+  if (isMobile) {
+    return (
+      <div className="player-bar mini-player">
+        <MiniProgress />
+        <button
+          className="mini-now"
+          disabled={!track}
+          onClick={() => track && p.setShowVinyl(true)}
+          aria-label={track ? `Abrir reproductor de ${track.title}` : "Elige una canción"}
+        >
+          {track ? (
+            <>
+              <div className="player-cover">
+                {track.coverPath ? (
+                  <img src={api.fileUrl(track.coverPath)} alt="" />
+                ) : (
+                  <DefaultCover name={track.album} size={44} />
+                )}
+              </div>
+              <div className="player-track-info">
+                <div className="t-title">{track.title}</div>
+                <div className="t-artist">{track.artist}</div>
+              </div>
+            </>
+          ) : (
+            <span className="player-empty">Elige una canción</span>
+          )}
+        </button>
+
+        <div className="mini-actions">
+          <button
+            className={track?.favorite ? "active-toggle" : ""}
+            onClick={() => track && void setFavorite(track.id, !track.favorite)}
+            disabled={!track}
+            aria-label={track?.favorite ? "Quitar de favoritas" : "Agregar a favoritas"}
+          >
+            <IconHeart filled={track?.favorite ?? false} />
+          </button>
+          <button
+            className="play-btn"
+            onClick={p.togglePlay}
+            disabled={!track}
+            aria-label={p.isPlaying ? "Pausar" : "Reproducir"}
+          >
+            {p.isPlaying ? <IconPause /> : <IconPlay />}
+          </button>
+        </div>
+
+        {p.playError && (
+          <div className="player-error" role="alert">
+            {p.playError}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="player-bar">
@@ -114,11 +185,19 @@ export default function PlayerBar() {
       <div className="player-extra">
         <button
           className={track?.favorite ? "active-toggle" : ""}
-          onClick={() => track && setFavorite(track.id, !track.favorite)}
+          onClick={() => track && void setFavorite(track.id, !track.favorite)}
           disabled={!track}
           aria-label={track?.favorite ? "Quitar de favoritas" : "Agregar a favoritas"}
         >
           <IconHeart filled={track?.favorite ?? false} />
+        </button>
+        <button
+          aria-label="Temporizador de apagado"
+          className={p.sleepTimer.mode !== "off" ? "active-toggle" : ""}
+          onClick={() => setShowSleepTimer(true)}
+          title="Temporizador de apagado"
+        >
+          <IconMoon />
         </button>
         <button
           aria-label="Ver cola"
@@ -136,6 +215,13 @@ export default function PlayerBar() {
           onClick={() => p.setShowVinyl(!p.showVinyl)}
         >
           <IconVinyl />
+        </button>
+        <button
+          aria-label="Ajustes"
+          onClick={() => setShowSettings(true)}
+          title="Ajustes"
+        >
+          <IconSettings />
         </button>
         <button onClick={() => p.setVolume(muted ? 0.7 : 0)} aria-label={muted ? "Activar volumen" : "Silenciar"}>
           {muted ? <IconVolumeMute /> : <IconVolume />}

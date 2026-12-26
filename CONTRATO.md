@@ -24,6 +24,13 @@ En la carpeta de configuracion de la app solo se guarda `config.json` con `{ "fo
 | rename_playlist | playlistId, name | () |
 | delete_playlist | playlistId | () |
 | set_playlist_tracks | playlistId, trackIds (lista completa, en orden) | () |
+| get_lyrics | trackId | string \| null (.lrc/.txt junto al audio) |
+| export_backup | - | string (JSON de favoritas, dedicatorias y playlists) |
+| import_backup | json | ImportSummary (`{ matchedTracks, importedPlaylists }`) |
+| list_suggested_folders | - | string[] |
+
+## Eventos
+- `scan-progress`: `{ current, total }` emitido durante `get_library` / `scan_folder`.
 
 Los errores son strings en español para la persona usuaria.
 

@@ -29,8 +29,12 @@ Reproductor-listo
 Reproductor-girasoles
 Reproductor-android
 disenos
+*.rar
+*.zip
+*.7z
 *.apk
 *.aab
 *.keystore
+keystore.properties
 src-tauri/gen/android/app/build
 src-tauri/gen/android/.gradle

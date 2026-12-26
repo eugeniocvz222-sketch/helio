@@ -1,5 +1,7 @@
 mod commands;
 mod db;
+#[cfg(target_os = "android")]
+mod mobile;
 mod models;
 mod scanner;
 
@@ -9,13 +11,17 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let config_path: PathBuf = app.path().app_config_dir()?.join("config.json");
             app.manage(AppState::new(config_path));
             Ok(())
-        })
+        });
+
+    #[cfg(target_os = "android")]
+    let builder = builder
+        .plugin(mobile::init())
         .invoke_handler(tauri::generate_handler![
             commands::get_library,
             commands::scan_folder,
@@ -25,8 +31,46 @@ pub fn run() {
             commands::create_playlist,
             commands::rename_playlist,
             commands::delete_playlist,
-            commands::set_playlist_tracks
-        ])
+            commands::set_playlist_tracks,
+            commands::get_lyrics,
+            commands::export_backup,
+            commands::import_backup,
+            commands::list_suggested_folders,
+            mobile::android_set_queue,
+            mobile::android_play,
+            mobile::android_pause,
+            mobile::android_next,
+            mobile::android_prev,
+            mobile::android_seek,
+            mobile::android_set_repeat,
+            mobile::android_set_sleep_timer,
+            mobile::android_get_state,
+            mobile::android_check_storage_permission,
+            mobile::android_request_storage_permission,
+            mobile::android_pick_folder_tree,
+            mobile::android_get_app_version,
+            mobile::android_check_update,
+            mobile::android_download_and_install_update
+        ]);
+
+    #[cfg(not(target_os = "android"))]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        commands::get_library,
+        commands::scan_folder,
+        commands::set_favorite,
+        commands::set_dedication,
+        commands::list_playlists,
+        commands::create_playlist,
+        commands::rename_playlist,
+        commands::delete_playlist,
+        commands::set_playlist_tracks,
+        commands::get_lyrics,
+        commands::export_backup,
+        commands::import_backup,
+        commands::list_suggested_folders
+    ]);
+
+    builder
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

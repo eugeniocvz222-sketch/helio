@@ -1,10 +1,13 @@
 import { useMemo, useState } from "react";
 import { LibraryProvider, useLibrary } from "./context/LibraryContext";
 import { PlayerProvider, usePlayer } from "./context/PlayerContext";
+import { SettingsProvider, useSettings } from "./context/SettingsContext";
+import { UpdateProvider } from "./context/UpdateContext";
 import { normalizeText, plural } from "./utils";
 import type { Track } from "./types";
 import WelcomeScreen from "./components/WelcomeScreen";
 import Sidebar, { type View } from "./components/Sidebar";
+import BottomNav, { type MobileTab } from "./components/BottomNav";
 import PlayerBar from "./components/PlayerBar";
 import SearchBar from "./components/SearchBar";
 import TrackList from "./components/TrackList";
@@ -14,10 +17,14 @@ import ArtistDetail from "./components/ArtistDetail";
 import FavoritesView from "./components/FavoritesView";
 import DedicationsView from "./components/DedicationsView";
 import PlaylistView from "./components/PlaylistView";
+import PlaylistsMobileView from "./components/PlaylistsMobileView";
 import HomeView from "./components/HomeView";
 import QueueView from "./components/QueueView";
 import VinylMode from "./components/VinylMode";
 import DedicationCard from "./components/DedicationCard";
+import SleepTimerModal from "./components/SleepTimerModal";
+import SettingsModal from "./components/SettingsModal";
+import UpdateBanner from "./components/UpdateBanner";
 import Snow from "./components/Snow";
 import "./styles.css";
 
@@ -30,8 +37,10 @@ const NO_TRACKS: Track[] = [];
 function AppContent() {
   const { library, error, clearError } = useLibrary();
   const { showQueue } = usePlayer();
+  const { isMobile } = useSettings();
   const [view, setView] = useState<View>("home");
   const [playlistId, setPlaylistId] = useState<number | null>(null);
+  const [showMobilePlaylists, setShowMobilePlaylists] = useState(false);
   const [detail, setDetail] = useState<Detail | null>(null);
   const [search, setSearch] = useState("");
 
@@ -51,15 +60,52 @@ function AppContent() {
   const navigate = (next: View, id: number | null = null) => {
     setView(next);
     setPlaylistId(id);
+    setShowMobilePlaylists(false);
     setDetail(null);
     setSearch("");
   };
   const openDetail = (next: Detail) => {
     setDetail(next);
+    setShowMobilePlaylists(false);
     setSearch("");
   };
   const openAlbum = (album: string, artist: string) => openDetail({ kind: "album", album, artist });
   const openArtist = (artist: string) => openDetail({ kind: "artist", artist });
+
+  const handleMobileTab = (tab: MobileTab) => {
+    setDetail(null);
+    setSearch("");
+    if (tab === "playlists") {
+      setShowMobilePlaylists(true);
+      setPlaylistId(null);
+      return;
+    }
+    setShowMobilePlaylists(false);
+    if (tab === "library") {
+      if (view !== "albums" && view !== "tracks" && view !== "artists") {
+        setView("albums");
+      }
+      setPlaylistId(null);
+      return;
+    }
+    setView(tab);
+    setPlaylistId(null);
+  };
+
+  const librarySubNav = isMobile && !query && !detail && !showMobilePlaylists &&
+    (view === "albums" || view === "tracks" || view === "artists") && (
+      <div className="library-subtabs" role="tablist" aria-label="Vista de biblioteca">
+        <button role="tab" aria-selected={view === "albums"} className={view === "albums" ? "active" : ""} onClick={() => setView("albums")}>
+          Discos
+        </button>
+        <button role="tab" aria-selected={view === "tracks"} className={view === "tracks" ? "active" : ""} onClick={() => setView("tracks")}>
+          Canciones
+        </button>
+        <button role="tab" aria-selected={view === "artists"} className={view === "artists" ? "active" : ""} onClick={() => setView("artists")}>
+          Artistas
+        </button>
+      </div>
+    );
 
   const content = () => {
     if (query) {
@@ -90,20 +136,27 @@ function AppContent() {
         />
       );
     }
+    if (isMobile && showMobilePlaylists) {
+      return (
+        <PlaylistsMobileView
+          onOpenPlaylist={(id) => navigate("playlist", id)}
+        />
+      );
+    }
     switch (view) {
       case "home":
         return <HomeView tracks={tracks} onAlbum={openAlbum} onArtist={openArtist} />;
       case "tracks":
         return (
           <div>
-            <h2 className="view-title">Canciones</h2>
+            {!isMobile && <h2 className="view-title">Canciones</h2>}
             <TrackList tracks={tracks} queue={tracks} showDedicationEditor />
           </div>
         );
       case "albums":
         return (
           <div>
-            <h2 className="view-title">Discos</h2>
+            {!isMobile && <h2 className="view-title">Discos</h2>}
             <AlbumGrid tracks={tracks} onSelect={(g) => openAlbum(g.album, g.artist)} />
           </div>
         );
@@ -112,7 +165,7 @@ function AppContent() {
         for (const t of tracks) counts.set(t.artist, (counts.get(t.artist) ?? 0) + 1);
         return (
           <div>
-            <h2 className="view-title">Artistas</h2>
+            {!isMobile && <h2 className="view-title">Artistas</h2>}
             <div className="artist-list">
               {[...counts].map(([name, count]) => (
                 <button key={name} className="artist-item" onClick={() => openArtist(name)}>
@@ -129,18 +182,24 @@ function AppContent() {
         return <DedicationsView tracks={tracks} />;
       case "playlist":
         return playlistId === null ? null : (
-          <PlaylistView key={playlistId} playlistId={playlistId} onBack={() => navigate("home")} />
+          <PlaylistView
+            key={playlistId}
+            playlistId={playlistId}
+            onBack={() => (isMobile ? handleMobileTab("playlists") : navigate("home"))}
+          />
         );
     }
   };
 
   return (
-    <div className="app-layout">
+    <div className={`app-layout${isMobile ? " mobile" : ""}`}>
       <Snow />
       <div className="app-body">
-        <Sidebar view={view} playlistId={playlistId} onNavigate={navigate} />
+        {!isMobile && <Sidebar view={view} playlistId={playlistId} onNavigate={navigate} />}
         <main className="app-main">
+          <UpdateBanner />
           <SearchBar value={search} onChange={setSearch} />
+          {librarySubNav}
           {error && (
             <div className="error-banner" role="alert">
               <span>{error}</span>
@@ -151,19 +210,28 @@ function AppContent() {
         </main>
       </div>
       <PlayerBar />
+      {isMobile && (
+        <BottomNav view={view} showPlaylists={showMobilePlaylists} onSelect={handleMobileTab} />
+      )}
       {showQueue && <QueueView />}
       <VinylMode />
       <DedicationCard />
+      <SleepTimerModal />
+      <SettingsModal />
     </div>
   );
 }
 
 export default function App() {
   return (
-    <LibraryProvider>
-      <PlayerProvider>
-        <AppContent />
-      </PlayerProvider>
-    </LibraryProvider>
+    <SettingsProvider>
+      <UpdateProvider>
+        <LibraryProvider>
+          <PlayerProvider>
+            <AppContent />
+          </PlayerProvider>
+        </LibraryProvider>
+      </UpdateProvider>
+    </SettingsProvider>
   );
 }
