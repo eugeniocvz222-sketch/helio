@@ -1,5 +1,7 @@
 mod commands;
 mod db;
+#[cfg(not(target_os = "android"))]
+mod desktop_updater;
 #[cfg(target_os = "android")]
 mod mobile;
 mod models;
@@ -14,6 +16,8 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            #[cfg(not(target_os = "android"))]
+            desktop_updater::cleanup_old_exe();
             let config_path: PathBuf = app.path().app_config_dir()?.join("config.json");
             app.manage(AppState::new(config_path));
             Ok(())
@@ -67,7 +71,10 @@ pub fn run() {
         commands::get_lyrics,
         commands::export_backup,
         commands::import_backup,
-        commands::list_suggested_folders
+        commands::list_suggested_folders,
+        desktop_updater::desktop_get_app_version,
+        desktop_updater::desktop_check_update,
+        desktop_updater::desktop_download_and_install_update
     ]);
 
     builder

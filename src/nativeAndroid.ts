@@ -56,7 +56,7 @@ export interface NativeUpdateProgress {
 }
 
 export interface NativeInstallResult {
-  status: "installing" | "needs_install_permission";
+  status: "installing" | "needs_install_permission" | "restarting";
 }
 
 export const nativeAndroid = {
