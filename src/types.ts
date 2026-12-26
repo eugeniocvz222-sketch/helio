@@ -1,0 +1,28 @@
+export interface Track {
+  id: number;
+  /** Ruta absoluta del archivo; usar api.fileUrl(path) para reproducirlo. */
+  path: string;
+  title: string;
+  artist: string;
+  album: string;
+  trackNumber: number | null;
+  discNumber: number | null;
+  year: number | null;
+  durationSecs: number;
+  /** Ruta absoluta de la portada; usar api.fileUrl(coverPath). */
+  coverPath: string | null;
+  favorite: boolean;
+  dedication: string | null;
+}
+
+export interface Library {
+  /** null si todavia no se elige carpeta o si ya no existe. */
+  folder: string | null;
+  tracks: Track[];
+}
+
+export interface Playlist {
+  id: number;
+  name: string;
+  trackIds: number[];
+}

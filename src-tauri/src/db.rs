@@ -1,0 +1,255 @@
+use crate::models::{ExistingTrack, Playlist, ScannedTrack, Track};
+use rusqlite::{Connection, params};
+use std::path::{Path, PathBuf};
+
+pub fn open(root: &Path) -> Result<Connection, String> {
+    let app_dir = root.join(".reproductor");
+    std::fs::create_dir_all(app_dir.join("covers"))
+        .map_err(|e| format!("No se pudo preparar la biblioteca: {e}"))?;
+    let conn = Connection::open(app_dir.join("library.db"))
+        .map_err(|e| format!("No se pudo abrir la biblioteca: {e}"))?;
+    conn.pragma_update(None, "journal_mode", "DELETE")
+        .map_err(db_error)?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .map_err(db_error)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS tracks (
+            id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, size INTEGER NOT NULL DEFAULT 0,
+            modified_ns INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL, artist TEXT NOT NULL,
+            album TEXT NOT NULL, track_number INTEGER, disc_number INTEGER, year INTEGER,
+            duration_secs INTEGER NOT NULL DEFAULT 0, cover_relative TEXT, favorite INTEGER NOT NULL DEFAULT 0,
+            dedication TEXT, present INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE IF NOT EXISTS playlists (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS playlist_tracks (
+            playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+            track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL, PRIMARY KEY(playlist_id, track_id)
+        );"
+    ).map_err(db_error)?;
+    Ok(conn)
+}
+
+fn db_error(e: rusqlite::Error) -> String {
+    format!("Error de biblioteca: {e}")
+}
+fn opt_u32(v: Option<i64>) -> Option<u32> {
+    v.and_then(|n| u32::try_from(n).ok())
+}
+
+pub fn existing(conn: &Connection) -> Result<Vec<ExistingTrack>, String> {
+    let mut stmt = conn.prepare("SELECT path,size,modified_ns,title,artist,album,track_number,disc_number,year,duration_secs,cover_relative FROM tracks")
+        .map_err(db_error)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(ExistingTrack {
+                relative_path: r.get(0)?,
+                size: r.get::<_, i64>(1)?.max(0) as u64,
+                modified_ns: r.get(2)?,
+                title: r.get(3)?,
+                artist: r.get(4)?,
+                album: r.get(5)?,
+                track_number: opt_u32(r.get(6)?),
+                disc_number: opt_u32(r.get(7)?),
+                year: opt_u32(r.get(8)?),
+                duration_secs: r.get::<_, i64>(9)?.max(0) as u64,
+                cover_relative: r.get(10)?,
+            })
+        })
+        .map_err(db_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
+}
+
+pub fn apply_scan(conn: &mut Connection, scanned: &[ScannedTrack]) -> Result<(), String> {
+    let tx = conn.transaction().map_err(db_error)?;
+    tx.execute("UPDATE tracks SET present=0", [])
+        .map_err(db_error)?;
+    for item in scanned {
+        tx.execute("INSERT INTO tracks(path,size,modified_ns,title,artist,album,track_number,disc_number,year,duration_secs,cover_relative,present)
+                    VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1)
+                    ON CONFLICT(path) DO UPDATE SET size=excluded.size,modified_ns=excluded.modified_ns,title=excluded.title,
+                    artist=excluded.artist,album=excluded.album,track_number=excluded.track_number,disc_number=excluded.disc_number,
+                    year=excluded.year,duration_secs=excluded.duration_secs,cover_relative=excluded.cover_relative,present=1",
+            params![item.relative_path,item.size.min(i64::MAX as u64) as i64,item.modified_ns,item.title,item.artist,item.album,
+                item.track_number.map(i64::from),item.disc_number.map(i64::from),item.year.map(i64::from),
+                item.duration_secs.min(i64::MAX as u64) as i64,item.cover_relative]).map_err(db_error)?;
+    }
+    tx.commit().map_err(db_error)
+}
+
+pub fn library(conn: &Connection, root: &Path) -> Result<Vec<Track>, String> {
+    let mut stmt = conn.prepare("SELECT id,path,title,artist,album,track_number,disc_number,year,duration_secs,cover_relative,favorite,dedication FROM tracks WHERE present=1 ORDER BY artist COLLATE NOCASE, year, album COLLATE NOCASE, disc_number, track_number, title COLLATE NOCASE")
+        .map_err(db_error)?;
+    let rows = stmt
+        .query_map([], |r| {
+            let rel: String = r.get(1)?;
+            let abs = root.join(PathBuf::from(
+                rel.replace('/', std::path::MAIN_SEPARATOR_STR),
+            ));
+            let cover: Option<String> = r.get(9)?;
+            Ok(Track {
+                id: r.get(0)?,
+                path: clean_path(&abs),
+                title: r.get(2)?,
+                artist: r.get(3)?,
+                album: r.get(4)?,
+                track_number: opt_u32(r.get(5)?),
+                disc_number: opt_u32(r.get(6)?),
+                year: opt_u32(r.get(7)?),
+                duration_secs: r.get::<_, i64>(8)?.max(0) as u64,
+                cover_path: cover
+                    .map(|p| clean_path(&root.join(".reproductor").join("covers").join(p))),
+                favorite: r.get::<_, i64>(10)? != 0,
+                dedication: r.get(11)?,
+            })
+        })
+        .map_err(db_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
+}
+
+fn clean_path(path: &Path) -> String {
+    let s = path.to_string_lossy().into_owned();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+}
+
+pub fn list_playlists(conn: &Connection) -> Result<Vec<Playlist>, String> {
+    let mut stmt = conn
+        .prepare("SELECT id,name FROM playlists ORDER BY name COLLATE NOCASE,id")
+        .map_err(db_error)?;
+    let pairs = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    pairs.into_iter().map(|(id,name)| {
+        let mut s=conn.prepare("SELECT pt.track_id FROM playlist_tracks pt JOIN tracks t ON t.id=pt.track_id WHERE pt.playlist_id=?1 AND t.present=1 ORDER BY pt.position").map_err(db_error)?;
+        let ids=s.query_map([id],|r|r.get(0)).map_err(db_error)?.collect::<Result<Vec<i64>,_>>().map_err(db_error)?;
+        Ok(Playlist{id,name,track_ids:ids})
+    }).collect()
+}
+
+pub fn validate_name(name: &str) -> Result<String, String> {
+    let value = name.trim();
+    if value.is_empty() {
+        return Err("El nombre de la playlist no puede estar vacío.".into());
+    }
+    if value.chars().count() > 100 {
+        return Err("El nombre de la playlist no puede superar 100 caracteres.".into());
+    }
+    Ok(value.to_owned())
+}
+
+pub fn create_playlist(conn: &Connection, name: &str) -> Result<Playlist, String> {
+    let name = validate_name(name)?;
+    conn.execute("INSERT INTO playlists(name) VALUES(?1)", [&name])
+        .map_err(db_error)?;
+    Ok(Playlist {
+        id: conn.last_insert_rowid(),
+        name,
+        track_ids: vec![],
+    })
+}
+pub fn rename_playlist(conn: &Connection, id: i64, name: &str) -> Result<(), String> {
+    let name = validate_name(name)?;
+    if conn
+        .execute(
+            "UPDATE playlists SET name=?1 WHERE id=?2",
+            params![name, id],
+        )
+        .map_err(db_error)?
+        == 0
+    {
+        return Err("No se encontró la playlist.".into());
+    }
+    Ok(())
+}
+pub fn delete_playlist(conn: &Connection, id: i64) -> Result<(), String> {
+    if conn
+        .execute("DELETE FROM playlists WHERE id=?1", [id])
+        .map_err(db_error)?
+        == 0
+    {
+        return Err("No se encontró la playlist.".into());
+    }
+    Ok(())
+}
+
+pub fn set_playlist_tracks(conn: &mut Connection, id: i64, ids: &[i64]) -> Result<(), String> {
+    let tx = conn.transaction().map_err(db_error)?;
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM playlists WHERE id=?1)",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
+    if !exists {
+        return Err("No se encontró la playlist.".into());
+    }
+    let absent;
+    {
+        let mut s=tx.prepare("SELECT pt.track_id FROM playlist_tracks pt JOIN tracks t ON t.id=pt.track_id WHERE pt.playlist_id=?1 AND t.present=0 ORDER BY pt.position").map_err(db_error)?;
+        absent = s
+            .query_map([id], |r| r.get::<_, i64>(0))
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+    }
+    let mut unique = std::collections::HashSet::new();
+    for tid in ids {
+        if !unique.insert(*tid) {
+            return Err("La lista contiene pistas repetidas.".into());
+        }
+        let present: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM tracks WHERE id=?1 AND present=1)",
+                [tid],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        if !present {
+            return Err("No se encontró una pista disponible.".into());
+        }
+    }
+    tx.execute("DELETE FROM playlist_tracks WHERE playlist_id=?1", [id])
+        .map_err(db_error)?;
+    for (pos, tid) in ids.iter().chain(absent.iter()).enumerate() {
+        tx.execute(
+            "INSERT INTO playlist_tracks(playlist_id,track_id,position) VALUES(?1,?2,?3)",
+            params![id, tid, pos as i64],
+        )
+        .map_err(db_error)?;
+    }
+    tx.commit().map_err(db_error)
+}
+
+pub fn set_favorite(conn: &Connection, id: i64, value: bool) -> Result<(), String> {
+    if conn
+        .execute(
+            "UPDATE tracks SET favorite=?1 WHERE id=?2",
+            params![value as i64, id],
+        )
+        .map_err(db_error)?
+        == 0
+    {
+        return Err("No se encontró la pista.".into());
+    }
+    Ok(())
+}
+pub fn set_dedication(conn: &Connection, id: i64, text: Option<&str>) -> Result<(), String> {
+    if text.is_some_and(|s| s.chars().count() > 2000) {
+        return Err("La dedicatoria no puede superar 2000 caracteres.".into());
+    }
+    let value = text.map(str::trim).filter(|s| !s.is_empty());
+    if conn
+        .execute(
+            "UPDATE tracks SET dedication=?1 WHERE id=?2",
+            params![value, id],
+        )
+        .map_err(db_error)?
+        == 0
+    {
+        return Err("No se encontró la pista.".into());
+    }
+    Ok(())
+}

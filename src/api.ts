@@ -1,0 +1,89 @@
+import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
+import type { Library, Playlist, Track } from "./types";
+
+// Unico punto de contacto con Rust. Contrato completo en CONTRATO.md.
+// Los errores llegan como string en español, listos para mostrar.
+export interface Api {
+  getLibrary(): Promise<Library>;
+  /** Abre el dialogo del sistema. null si se cancela. */
+  pickFolder(): Promise<string | null>;
+  scanFolder(path: string): Promise<Library>;
+  setFavorite(trackId: number, favorite: boolean): Promise<void>;
+  setDedication(trackId: number, text: string | null): Promise<void>;
+  listPlaylists(): Promise<Playlist[]>;
+  createPlaylist(name: string): Promise<Playlist>;
+  renamePlaylist(playlistId: number, name: string): Promise<void>;
+  deletePlaylist(playlistId: number): Promise<void>;
+  setPlaylistTracks(playlistId: number, trackIds: number[]): Promise<void>;
+  fileUrl(path: string): string;
+}
+
+const tauriApi: Api = {
+  getLibrary: () => invoke("get_library"),
+  pickFolder: () => open({ directory: true, title: "Elige la carpeta de música" }),
+  scanFolder: (path) => invoke("scan_folder", { path }),
+  setFavorite: (trackId, favorite) => invoke("set_favorite", { trackId, favorite }),
+  setDedication: (trackId, text) => invoke("set_dedication", { trackId, text }),
+  listPlaylists: () => invoke("list_playlists"),
+  createPlaylist: (name) => invoke("create_playlist", { name }),
+  renamePlaylist: (playlistId, name) => invoke("rename_playlist", { playlistId, name }),
+  deletePlaylist: (playlistId) => invoke("delete_playlist", { playlistId }),
+  setPlaylistTracks: (playlistId, trackIds) =>
+    invoke("set_playlist_tracks", { playlistId, trackIds }),
+  fileUrl: (path) => convertFileSrc(path),
+};
+
+/** Datos falsos para abrir las pantallas en un navegador, sin Tauri. */
+function createMockApi(): Api {
+  // WAV corto generado en memoria para poder probar el reproductor.
+  const tone = (freq: number) => {
+    const rate = 8000, n = rate * 5, buf = new ArrayBuffer(44 + n), v = new DataView(buf);
+    const str = (o: number, s: string) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    str(0, "RIFF"); v.setUint32(4, 36 + n, true); str(8, "WAVEfmt ");
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, rate, true); v.setUint32(28, rate, true);
+    v.setUint16(32, 1, true); v.setUint16(34, 8, true);
+    str(36, "data"); v.setUint32(40, n, true);
+    for (let i = 0; i < n; i++) v.setUint8(44 + i, 128 + 20 * Math.sin((2 * Math.PI * freq * i) / rate));
+    return URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+  };
+  const tracks: Track[] = Array.from({ length: 24 }, (_, i) => ({
+    id: i + 1,
+    path: tone(220 + i * 20),
+    title: `Canción de prueba ${i + 1}`,
+    artist: `Artista ${Math.floor(i / 12) + 1}`,
+    album: `Disco ${Math.floor(i / 6) + 1}`,
+    trackNumber: (i % 6) + 1,
+    discNumber: 1,
+    year: 2010 + Math.floor(i / 6),
+    durationSecs: 5,
+    coverPath: null,
+    favorite: i % 7 === 0,
+    dedication: i === 0 ? "Esta me recuerda a cuando nos conocimos." : null,
+  }));
+  let folder: string | null = null;
+  let playlists: Playlist[] = [{ id: 1, name: "Para ti", trackIds: [1, 5, 9] }];
+  let nextId = 2;
+  const library = (): Library =>
+    structuredClone({ folder, tracks: folder ? tracks : [] });
+  return {
+    getLibrary: async () => library(),
+    pickFolder: async () => "C:\\Musica",
+    scanFolder: async (path) => { folder = path; return library(); },
+    setFavorite: async (id, favorite) => { tracks.find((t) => t.id === id)!.favorite = favorite; },
+    setDedication: async (id, text) => { tracks.find((t) => t.id === id)!.dedication = text?.trim() || null; },
+    listPlaylists: async () => structuredClone(playlists),
+    createPlaylist: async (name) => {
+      const p = { id: nextId++, name, trackIds: [] };
+      playlists.push(p);
+      return structuredClone(p);
+    },
+    renamePlaylist: async (id, name) => { playlists.find((p) => p.id === id)!.name = name; },
+    deletePlaylist: async (id) => { playlists = playlists.filter((p) => p.id !== id); },
+    setPlaylistTracks: async (id, trackIds) => { playlists.find((p) => p.id === id)!.trackIds = [...trackIds]; },
+    fileUrl: (path) => path,
+  };
+}
+
+export const api: Api = isTauri() ? tauriApi : createMockApi();
