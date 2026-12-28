@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
-import { api } from "./api";
+import { api, isAndroid } from "./api";
+import { nativeAndroid } from "./nativeAndroid";
 import { LibraryProvider, useLibrary } from "./context/LibraryContext";
 import { PlayerProvider, usePlayer } from "./context/PlayerContext";
 import { SettingsProvider, useSettings } from "./context/SettingsContext";
 import { UpdateProvider } from "./context/UpdateContext";
 import { normalizeText, plural } from "./utils";
-import type { LyricsSearchHit, Track } from "./types";
+import type { LibraryHealth, LyricsSearchHit, Track, WifiSyncStatus, WrappedStats } from "./types";
 import WelcomeScreen from "./components/WelcomeScreen";
 import Sidebar, { type View } from "./components/Sidebar";
 import BottomNav, { type MobileTab } from "./components/BottomNav";
@@ -32,6 +33,12 @@ import MoodEditorModal from "./components/MoodEditorModal";
 import DedicationCard from "./components/DedicationCard";
 import SleepTimerModal from "./components/SleepTimerModal";
 import SettingsModal from "./components/SettingsModal";
+import { EqualizerModal } from "./components/EqualizerModal";
+import { MetadataEditorModal } from "./components/MetadataEditorModal";
+import { SmartPlaylistsView } from "./components/SmartPlaylistsView";
+import { LibraryHealthModal } from "./components/LibraryHealthModal";
+import { WifiSyncModal } from "./components/WifiSyncModal";
+import { WrappedView } from "./components/WrappedView";
 import UpdateBanner from "./components/UpdateBanner";
 import Snow from "./components/Snow";
 import "./styles.css";
@@ -43,15 +50,83 @@ type Detail =
 const NO_TRACKS: Track[] = [];
 
 function AppContent() {
-  const { library, error, clearError, getTrack, setTrackMoods } = useLibrary();
-  const { showQueue, playTrack } = usePlayer();
-  const { isMobile } = useSettings();
+  const { library, error, clearError, getTrack, setTrackMoods, updateTrackMetadata, refreshLibrary } = useLibrary();
+  const { showQueue, playTrack, playShuffled } = usePlayer();
+  const {
+    isMobile,
+    eq,
+    updateEq,
+    showEq,
+    setShowEq,
+    showHealth,
+    setShowHealth,
+    showWifiSync,
+    setShowWifiSync,
+    editMetadataTrackId,
+    setEditMetadataTrackId,
+  } = useSettings();
   const [view, setView] = useState<View>("home");
   const [playlistId, setPlaylistId] = useState<number | null>(null);
   const [showMobilePlaylists, setShowMobilePlaylists] = useState(false);
   const [detail, setDetail] = useState<Detail | null>(null);
   const [search, setSearch] = useState("");
   const [lyricHits, setLyricHits] = useState<LyricsSearchHit[]>([]);
+  const [wrappedStats, setWrappedStats] = useState<WrappedStats | null>(null);
+  const [wrappedLoading, setWrappedLoading] = useState(false);
+  const [health, setHealth] = useState<LibraryHealth | null>(null);
+  const [healthLoading, setHealthLoading] = useState(false);
+  const [wifiStatus, setWifiStatus] = useState<WifiSyncStatus>({
+    running: false,
+    url: null,
+    ip: null,
+    port: null,
+    pin: null,
+  });
+
+  const loadWrapped = () => {
+    setWrappedLoading(true);
+    void api
+      .getWrappedStats()
+      .then(setWrappedStats)
+      .catch(() => {})
+      .finally(() => setWrappedLoading(false));
+  };
+
+  const loadHealth = () => {
+    setHealthLoading(true);
+    void api
+      .scanLibraryHealth()
+      .then(setHealth)
+      .catch(() => {})
+      .finally(() => setHealthLoading(false));
+  };
+
+  useEffect(() => {
+    if (view === "wrapped" || view === "smart") loadWrapped();
+  }, [view]);
+
+  useEffect(() => {
+    if (showHealth) loadHealth();
+  }, [showHealth]);
+
+  useEffect(() => {
+    if (showWifiSync) {
+      void api.wifiSyncStatus().then(setWifiStatus).catch(() => {});
+    }
+  }, [showWifiSync]);
+
+  const exportPoster = async (base64Png: string, share: boolean) => {
+    if (isAndroid()) {
+      await nativeAndroid.saveOrShareImage(base64Png, `helio-wrapped-${new Date().toISOString().slice(0, 10)}.png`, share);
+      return;
+    }
+    const a = document.createElement("a");
+    a.href = base64Png;
+    a.download = `helio-wrapped-${new Date().toISOString().slice(0, 10)}.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
 
   const tracks = library?.tracks ?? NO_TRACKS;
   const index = useMemo(
@@ -203,7 +278,14 @@ function AppContent() {
     }
     switch (view) {
       case "home":
-        return <HomeView tracks={tracks} onAlbum={openAlbum} onArtist={openArtist} />;
+        return (
+          <HomeView
+            tracks={tracks}
+            onAlbum={openAlbum}
+            onArtist={openArtist}
+            onNavigate={(v) => navigate(v)}
+          />
+        );
       case "tracks":
         return (
           <div>
@@ -240,6 +322,30 @@ function AppContent() {
         return <DedicationsView tracks={tracks} />;
       case "moods":
         return <MoodsView tracks={tracks} />;
+      case "smart":
+        return (
+          <SmartPlaylistsView
+            tracks={tracks}
+            playedTrackIds={wrappedStats?.playedTrackIds ?? []}
+            onPlayTrack={(t, q) => playTrack(t, q)}
+            onPlayShuffled={(q) => playShuffled(q)}
+            fileUrl={api.fileUrl}
+          />
+        );
+      case "wrapped":
+        return (
+          <WrappedView
+            stats={wrappedStats}
+            loading={wrappedLoading}
+            fileUrl={api.fileUrl}
+            onRefresh={loadWrapped}
+            onExportPoster={exportPoster}
+            onPlayTrackById={(id) => {
+              const t = getTrack(id);
+              if (t) playTrack(t);
+            }}
+          />
+        );
       case "playlist":
         return playlistId === null ? null : (
           <PlaylistView
@@ -284,6 +390,50 @@ function AppContent() {
       <DedicationCard />
       <SleepTimerModal />
       <SettingsModal />
+      <EqualizerModal
+        open={showEq}
+        eq={eq}
+        onChange={updateEq}
+        onClose={() => setShowEq(false)}
+      />
+      <MetadataEditorModal
+        open={editMetadataTrackId !== null}
+        track={editMetadataTrackId !== null ? (getTrack(editMetadataTrackId) ?? null) : null}
+        coverUrl={
+          editMetadataTrackId !== null && getTrack(editMetadataTrackId)?.coverPath
+            ? api.fileUrl(getTrack(editMetadataTrackId)!.coverPath!)
+            : null
+        }
+        onSave={async (payload) => {
+          await updateTrackMetadata(payload);
+        }}
+        onClose={() => setEditMetadataTrackId(null)}
+      />
+      <LibraryHealthModal
+        open={showHealth}
+        health={health}
+        loading={healthLoading}
+        tracks={tracks}
+        onRefresh={loadHealth}
+        onEditTrack={(t) => {
+          setShowHealth(false);
+          setEditMetadataTrackId(t.id);
+        }}
+        onClose={() => setShowHealth(false)}
+      />
+      <WifiSyncModal
+        open={showWifiSync}
+        status={wifiStatus}
+        onStartServer={async () => setWifiStatus(await api.wifiSyncStart())}
+        onStopServer={async () => setWifiStatus(await api.wifiSyncStop())}
+        onFetchManifest={(url, pin) => api.wifiSyncFetchManifest(url, pin)}
+        onPull={async (url, pin, ids, syncBackup) => {
+          const res = await api.wifiSyncPull(url, pin, ids, syncBackup);
+          await refreshLibrary();
+          return res;
+        }}
+        onClose={() => setShowWifiSync(false)}
+      />
     </div>
   );
 }

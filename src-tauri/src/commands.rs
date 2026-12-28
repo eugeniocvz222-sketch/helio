@@ -1,9 +1,21 @@
 use crate::{
     db,
-    models::{BackupData, ImportSummary, Library, LyricsSearchHit, ScanProgress},
+    models::{
+        BackupData, ImportSummary, Library, LibraryHealth, LyricsSearchHit, RemoteManifest,
+        ScanProgress, Track, TrackBookmark, WifiSyncPullResult, WifiSyncStatus, WrappedStats,
+    },
     scanner,
+    wifi_sync::{self, WifiSyncServer},
+};
+use lofty::{
+    config::WriteOptions,
+    file::{AudioFile, TaggedFileExt},
+    picture::{MimeType, Picture, PictureType},
+    probe::Probe,
+    tag::{Accessor, ItemKey, Tag, items::Timestamp},
 };
 use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -17,6 +29,7 @@ pub struct RuntimeState {
 pub struct AppState {
     pub inner: Arc<Mutex<RuntimeState>>,
     pub config_path: PathBuf,
+    pub wifi_sync: Mutex<WifiSyncServer>,
 }
 impl AppState {
     pub fn new(config_path: PathBuf) -> Self {
@@ -26,20 +39,53 @@ impl AppState {
                 conn: None,
             })),
             config_path,
+            wifi_sync: Mutex::new(WifiSyncServer::default()),
         }
     }
+}
+
+/// Contenido de `config.json`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    folder: Option<String>,
+    excluded_folders: Vec<String>,
+    close_to_tray: bool,
+}
+
+pub fn load_config(path: &Path) -> AppConfig {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn close_to_tray_enabled(path: &Path) -> bool {
+    load_config(path).close_to_tray
+}
+
+/// Cambia una parte de la configuración sin perder el resto.
+fn update_config(path: &Path, change: impl FnOnce(&mut AppConfig)) -> Result<(), String> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().map_err(|_| lock_error())?;
+    let error = |e: std::io::Error| format!("No se pudo guardar la configuración: {e}");
+    let mut config = load_config(path);
+    change(&mut config);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(error)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(&config).map_err(|e| e.to_string())?).map_err(error)?;
+    std::fs::rename(&tmp, path).map_err(error)
 }
 
 fn lock_error() -> String {
     "No se pudo acceder al estado de la biblioteca.".into()
 }
 fn config_folder(path: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<serde_json::Value>(&text)
-        .ok()?
-        .get("folder")?
-        .as_str()
-        .map(PathBuf::from)
+    load_config(path).folder.map(PathBuf::from)
 }
 /// Carpeta `Musica` junto al programa (escritorio) o rutas estándar (Android).
 fn portable_folder() -> Option<PathBuf> {
@@ -94,13 +140,19 @@ fn resolve_folder(config_path: &Path) -> Option<PathBuf> {
         .filter(|f| f.is_dir())
         .or_else(portable_folder)
 }
-fn scan_into(folder: &Path, app: Option<&AppHandle>) -> Result<(Connection, Library), String> {
+fn scan_into(
+    folder: &Path,
+    excluded_folders: &[String],
+    app: Option<&AppHandle>,
+) -> Result<(Connection, Library), String> {
     let mut conn = db::open(folder)?;
-    let scanned = scanner::scan_with_progress(folder, &db::existing(&conn)?, |current, total| {
-        if let Some(handle) = app {
-            let _ = handle.emit("scan-progress", ScanProgress { current, total });
-        }
-    })?;
+    let existing = db::existing(&conn)?;
+    let scanned =
+        scanner::scan_with_progress(folder, &existing, excluded_folders, |current, total| {
+            if let Some(handle) = app {
+                let _ = handle.emit("scan-progress", ScanProgress { current, total });
+            }
+        })?;
     db::apply_scan(&mut conn, &scanned.tracks)?;
     let tracks = db::library(&conn, folder)?;
     Ok((
@@ -133,7 +185,8 @@ fn library_locked(
         });
     };
     // Al abrir se revisa la carpeta; solo se releen los archivos nuevos o cambiados.
-    let (conn, library) = scan_into(&folder, app)?;
+    let excluded = load_config(config_path).excluded_folders;
+    let (conn, library) = scan_into(&folder, &excluded, app)?;
     state.folder = Some(folder);
     state.conn = Some(conn);
     Ok(library)
@@ -151,18 +204,6 @@ fn allow_folder(app: &AppHandle, folder: &str) -> Result<(), String> {
         .allow_directory(covers, true)
         .map_err(|e| format!("No se pudo habilitar el acceso a las portadas: {e}"))
 }
-fn config_save(path: &Path, folder: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("No se pudo guardar la carpeta: {e}"))?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    let value = serde_json::json!({"folder":clean_path(folder)});
-    std::fs::write(&tmp, serde_json::to_vec(&value).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("No se pudo guardar la carpeta: {e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("No se pudo guardar la carpeta: {e}"))
-}
-
 #[tauri::command]
 pub async fn get_library(state: State<'_, AppState>, app: AppHandle) -> Result<Library, String> {
     let shared = state.inner.clone();
@@ -196,17 +237,13 @@ pub async fn scan_folder(
     let config = state.config_path.clone();
     let app_clone = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let (conn, library) = scan_into(&canonical, Some(&app_clone))?;
+        let excluded = load_config(&config).excluded_folders;
+        let (conn, library) = scan_into(&canonical, &excluded, Some(&app_clone))?;
         // La carpeta portatil no se guarda como ruta fija: asi se puede mover todo junto.
         let portable = portable_folder().and_then(|p| std::fs::canonicalize(p).ok());
-        if portable.as_deref() == Some(canonical.as_path()) {
-            if config.exists() {
-                std::fs::remove_file(&config)
-                    .map_err(|e| format!("No se pudo guardar la carpeta: {e}"))?;
-            }
-        } else {
-            config_save(&config, &canonical)?;
-        }
+        let is_portable = portable.as_deref() == Some(canonical.as_path());
+        let folder = (!is_portable).then(|| clean_path(&canonical));
+        update_config(&config, |c| c.folder = folder)?;
         let mut s = shared.lock().map_err(|_| lock_error())?;
         s.folder = Some(canonical);
         s.conn = Some(conn);
@@ -224,13 +261,23 @@ fn with_conn<T>(
     state: &AppState,
     f: impl FnOnce(&mut Connection) -> Result<T, String>,
 ) -> Result<T, String> {
+    with_library(state, |conn, _| f(conn))
+}
+
+/// Como `with_conn`, pero también entrega la carpeta de la biblioteca.
+fn with_library<T>(
+    state: &AppState,
+    f: impl FnOnce(&mut Connection, &Path) -> Result<T, String>,
+) -> Result<T, String> {
     let mut s = state.inner.lock().map_err(|_| lock_error())?;
     if s.conn.is_none() {
         library_locked(&mut s, &state.config_path, None)?;
     }
-    f(s.conn
-        .as_mut()
-        .ok_or("Primero elige una carpeta de música.")?)
+    let RuntimeState { folder, conn } = &mut *s;
+    match (folder, conn) {
+        (Some(folder), Some(conn)) => f(conn, folder),
+        _ => Err("Primero elige una carpeta de música.".into()),
+    }
 }
 
 #[tauri::command(async)]
@@ -645,6 +692,369 @@ pub fn list_suggested_folders() -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+#[tauri::command(async)]
+pub fn get_excluded_folders(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    Ok(load_config(&state.config_path).excluded_folders)
+}
+
+/// Se aplica en el siguiente escaneo.
+#[tauri::command(async)]
+pub fn set_excluded_folders(
+    folders: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let mut clean: Vec<String> = Vec::new();
+    for folder in folders {
+        let folder = folder.trim();
+        if !folder.is_empty() && !clean.iter().any(|f| f == folder) {
+            clean.push(folder.to_owned());
+        }
+    }
+    update_config(&state.config_path, |c| c.excluded_folders = clean)
+}
+
+#[tauri::command(async)]
+pub fn get_close_to_tray(state: State<'_, AppState>) -> Result<bool, String> {
+    Ok(load_config(&state.config_path).close_to_tray)
+}
+
+#[tauri::command(async)]
+pub fn set_close_to_tray(enabled: bool, state: State<'_, AppState>) -> Result<(), String> {
+    update_config(&state.config_path, |c| c.close_to_tray = enabled)
+}
+
+#[tauri::command(async)]
+pub fn get_track_bookmarks(
+    track_id: i64,
+    state: State<'_, AppState>,
+) -> Result<Vec<TrackBookmark>, String> {
+    with_conn(&state, |c| db::get_track_bookmarks(c, track_id))
+}
+
+#[tauri::command(async)]
+pub fn add_track_bookmark(
+    track_id: i64,
+    time_secs: f64,
+    label: String,
+    state: State<'_, AppState>,
+) -> Result<TrackBookmark, String> {
+    with_conn(&state, |c| db::add_track_bookmark(c, track_id, time_secs, &label))
+}
+
+#[tauri::command(async)]
+pub fn delete_track_bookmark(id: i64, state: State<'_, AppState>) -> Result<(), String> {
+    with_conn(&state, |c| db::delete_track_bookmark(c, id))
+}
+
+#[tauri::command(async)]
+pub fn record_play(track_id: i64, secs: i64, state: State<'_, AppState>) -> Result<(), String> {
+    with_conn(&state, |c| db::record_play(c, track_id, secs))
+}
+
+#[tauri::command(async)]
+pub fn get_wrapped_stats(state: State<'_, AppState>) -> Result<WrappedStats, String> {
+    with_library(&state, |c, root| db::get_wrapped_stats(c, root))
+}
+
+#[tauri::command(async)]
+pub fn scan_library_health(state: State<'_, AppState>) -> Result<LibraryHealth, String> {
+    with_conn(&state, |c| db::scan_library_health(c))
+}
+
+#[tauri::command(async)]
+pub fn save_lyrics(
+    track_id: i64,
+    lrc: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let audio = track_abs_path(&state, track_id)?.ok_or("No se encontró la pista.")?;
+    let path = audio.with_extension("lrc");
+    std::fs::write(&path, lrc).map_err(|e| format!("No se pudo guardar la letra: {e}"))?;
+    Ok(clean_path(&path))
+}
+
+/// Decodifica base64 estándar; acepta el prefijo `data:...;base64,`, espacios y relleno ausente.
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let text = match text.trim_start().strip_prefix("data:") {
+        Some(rest) => rest.split_once(";base64,")?.1,
+        None => text,
+    };
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut buffer, mut bits, mut symbols, mut padding) = (0u32, 0u32, 0usize, 0usize);
+    for b in text.bytes().filter(|b| !b.is_ascii_whitespace()) {
+        let value = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                padding += 1;
+                continue;
+            }
+            _ => return None,
+        };
+        if padding > 0 {
+            return None;
+        }
+        symbols += 1;
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    let padding_ok = padding == 0 || (padding <= 2 && (symbols + padding).is_multiple_of(4));
+    (symbols % 4 != 1 && padding_ok).then_some(out)
+}
+
+fn decode_cover(base64: &str) -> Result<Picture, String> {
+    let data = decode_base64(base64)
+        .filter(|d| !d.is_empty())
+        .ok_or("La imagen de portada no es válida.")?;
+    let mime = if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        MimeType::Jpeg
+    } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        MimeType::Png
+    } else {
+        return Err("La portada debe ser una imagen JPG o PNG.".into());
+    };
+    Ok(Picture::unchecked(data)
+        .pic_type(PictureType::CoverFront)
+        .mime_type(mime)
+        .build())
+}
+
+pub struct MetadataEdit {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub year: Option<u32>,
+    pub track_number: Option<u32>,
+    pub cover_base64: Option<String>,
+}
+
+fn set_text(tag: &mut Tag, key: ItemKey, value: &str) {
+    tag.remove_key(key);
+    if !value.is_empty() {
+        tag.insert_text(key, value.to_owned());
+    }
+}
+
+/// Escribe los cambios en las etiquetas del archivo. Solo toca los campos que cambian respecto a
+/// lo que muestra la biblioteca, así no se pierden fechas completas ni listas de artistas.
+fn write_metadata(root: &Path, audio: &Path, edit: &MetadataEdit) -> Result<(), String> {
+    let title = edit.title.trim();
+    let (artist, album) = (edit.artist.trim(), edit.album.trim());
+    let track_number = edit.track_number.filter(|n| *n > 0);
+    if title.is_empty() {
+        return Err("El título no puede estar vacío.".into());
+    }
+    let year = match edit.year.filter(|y| *y > 0) {
+        Some(y) if !(1000..=9999).contains(&y) => {
+            return Err("El año debe tener 4 cifras.".into());
+        }
+        y => y,
+    };
+    let cover = edit
+        .cover_base64
+        .as_deref()
+        .filter(|c| !c.trim().is_empty())
+        .map(decode_cover)
+        .transpose()?;
+
+    let current = scanner::scan_file(root, audio)?;
+    let mut file = Probe::open(audio)
+        .map_err(|e| format!("No se pudo abrir la canción: {e}"))?
+        .guess_file_type()
+        .map_err(|e| format!("No se pudo abrir la canción: {e}"))?
+        .read()
+        .map_err(|_| "Este archivo no permite editar sus datos: no se pudo leer su formato.")?;
+    let kind = file.primary_tag_type();
+    if !file.tag_support(kind).is_writable() {
+        return Err("Este formato no permite guardar datos en el archivo.".into());
+    }
+    let mut tag = match file.primary_tag().or_else(|| file.first_tag()) {
+        Some(existing) => {
+            let mut tag = existing.clone();
+            if tag.tag_type() != kind {
+                tag.re_map(kind);
+            }
+            tag
+        }
+        None => Tag::new(kind),
+    };
+
+    // El título mostrado puede incluir a los invitados ("(con ...)"), que salen de la lista de
+    // artistas: si cambia uno de los dos se escriben ambos para que un reescaneo dé lo mismo.
+    if title != current.title || artist != current.artist {
+        set_text(&mut tag, ItemKey::TrackTitle, title);
+        let artist = if artist == scanner::UNKNOWN_ARTIST { "" } else { artist };
+        tag.remove_key(ItemKey::TrackArtists);
+        set_text(&mut tag, ItemKey::TrackArtist, artist);
+        let keeps_album_artist = tag
+            .get_string(ItemKey::AlbumArtist)
+            .is_none_or(|a| scanner::is_various(a.trim()));
+        if !keeps_album_artist {
+            set_text(&mut tag, ItemKey::AlbumArtist, artist);
+        }
+    }
+    if album != current.album {
+        let album = if album == scanner::UNKNOWN_ALBUM { "" } else { album };
+        set_text(&mut tag, ItemKey::AlbumTitle, album);
+    }
+    if year != current.year {
+        match year.and_then(|y| u16::try_from(y).ok()) {
+            Some(year) => tag.set_date(Timestamp {
+                year,
+                ..Timestamp::default()
+            }),
+            None => tag.remove_date(),
+        }
+    }
+    if track_number != current.track_number.filter(|n| *n > 0) {
+        match track_number {
+            Some(n) => tag.set_track(n),
+            None => tag.remove_track(),
+        }
+    }
+    if let Some(cover) = cover {
+        tag.remove_picture_type(PictureType::CoverFront);
+        tag.push_picture(cover);
+    }
+
+    // Se escribe sobre una copia y se reemplaza al final: si algo falla, el original queda intacto.
+    let tmp_dir = root.join(".reproductor").join("tmp");
+    let name = audio.file_name().ok_or("No se encontró la pista.")?;
+    let tmp = tmp_dir.join(name);
+    file.clear();
+    file.insert_tag(tag);
+    let result = std::fs::create_dir_all(&tmp_dir)
+        .and_then(|()| std::fs::copy(audio, &tmp))
+        .map_err(|e| format!("No se pudo preparar la canción para editarla: {e}"))
+        .and_then(|_| {
+            file.save_to_path(&tmp, WriteOptions::default())
+                .map_err(|e| format!("No se pudieron guardar los datos en este archivo: {e}"))
+        })
+        .and_then(|()| {
+            std::fs::rename(&tmp, audio).map_err(|e| {
+                format!("No se pudo reemplazar la canción (¿está en uso o es de solo lectura?): {e}")
+            })
+        });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub fn update_track_metadata(
+    track_id: i64,
+    title: String,
+    artist: String,
+    album: String,
+    year: Option<u32>,
+    track_number: Option<u32>,
+    cover_base64: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Track, String> {
+    let edit = MetadataEdit {
+        title,
+        artist,
+        album,
+        year,
+        track_number,
+        cover_base64,
+    };
+    let (root, audio) = with_library(&state, |c, root| {
+        let rel = db::track_relative_path(c, track_id)?.ok_or("No se encontró la pista.")?;
+        Ok((
+            root.to_path_buf(),
+            root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)),
+        ))
+    })?;
+    write_metadata(&root, &audio, &edit)?;
+    with_conn(&state, |c| refresh_track(c, &root, &audio, track_id))
+}
+
+/// Relee el archivo editado igual que un escaneo y actualiza su fila.
+fn refresh_track(
+    conn: &Connection,
+    root: &Path,
+    audio: &Path,
+    track_id: i64,
+) -> Result<Track, String> {
+    let item = scanner::scan_file(root, audio)?;
+    db::update_track_metadata_row(
+        conn,
+        root,
+        track_id,
+        &item.title,
+        &item.artist,
+        &item.album,
+        item.year,
+        item.track_number,
+        item.size,
+        item.modified_ns,
+        item.cover_relative.as_deref(),
+    )
+}
+
+fn wifi_server<'a>(
+    state: &'a State<'_, AppState>,
+) -> Result<std::sync::MutexGuard<'a, WifiSyncServer>, String> {
+    state
+        .wifi_sync
+        .lock()
+        .map_err(|_| "No se pudo acceder a la sincronización WiFi.".into())
+}
+
+#[tauri::command(async)]
+pub fn wifi_sync_start(state: State<'_, AppState>) -> Result<WifiSyncStatus, String> {
+    // Falla pronto si todavía no hay biblioteca que compartir.
+    with_conn(&state, |_| Ok(()))?;
+    wifi_server(&state)?.start(state.inner.clone())
+}
+
+#[tauri::command(async)]
+pub fn wifi_sync_stop(state: State<'_, AppState>) -> Result<WifiSyncStatus, String> {
+    Ok(wifi_server(&state)?.stop())
+}
+
+#[tauri::command(async)]
+pub fn wifi_sync_status(state: State<'_, AppState>) -> Result<WifiSyncStatus, String> {
+    Ok(wifi_server(&state)?.status())
+}
+
+#[tauri::command]
+pub async fn wifi_sync_fetch_manifest(url: String, pin: String) -> Result<RemoteManifest, String> {
+    tauri::async_runtime::spawn_blocking(move || wifi_sync::fetch_remote_manifest(&url, &pin))
+        .await
+        .map_err(|e| format!("No se pudo consultar el otro dispositivo: {e}"))?
+}
+
+#[tauri::command]
+pub async fn wifi_sync_pull(
+    url: String,
+    pin: String,
+    track_ids: Vec<i64>,
+    sync_backup: bool,
+    state: State<'_, AppState>,
+) -> Result<WifiSyncPullResult, String> {
+    let folder = with_library(&state, |_, root| Ok(root.to_path_buf()))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        // Conexión propia: la app sigue respondiendo durante la descarga y dos dispositivos que
+        // se sincronizan a la vez no se bloquean entre sí.
+        let mut conn = db::open(&folder)?;
+        wifi_sync::pull_from_peer(&url, &pin, &track_ids, sync_backup, &folder, &mut conn)
+    })
+    .await
+    .map_err(|e| format!("No se pudo sincronizar: {e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,5 +1154,141 @@ mod tests {
         v[2] = f32::NAN;
         let out = sanitize_peaks(&v).unwrap();
         assert_eq!(&out[..4], &[1.0, 0.0, 0.0, 0.5]);
+    }
+
+    #[test]
+    fn config_keeps_other_settings() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("sub").join("config.json");
+        assert!(!load_config(&p).close_to_tray);
+        update_config(&p, |c| c.excluded_folders = vec!["Podcasts".into()]).unwrap();
+        update_config(&p, |c| c.close_to_tray = true).unwrap();
+        update_config(&p, |c| c.folder = Some("X".into())).unwrap();
+        update_config(&p, |c| c.folder = None).unwrap();
+        let c = load_config(&p);
+        assert_eq!((c.folder, c.close_to_tray), (None, true));
+        assert_eq!(c.excluded_folders, ["Podcasts"]);
+        // Configuración de una versión anterior.
+        std::fs::write(&p, r#"{"folder":"C:\\Musica"}"#).unwrap();
+        assert_eq!(config_folder(&p), Some(PathBuf::from(r"C:\Musica")));
+        assert!(load_config(&p).excluded_folders.is_empty());
+    }
+
+    #[test]
+    fn decodes_base64() {
+        assert_eq!(decode_base64("aG9sYQ==").as_deref(), Some(&b"hola"[..]));
+        assert_eq!(decode_base64("aG9s\nYQ").as_deref(), Some(&b"hola"[..]));
+        assert_eq!(decode_base64("data:image/png;base64,/+8=").as_deref(), Some(&[0xFF, 0xEF][..]));
+        assert_eq!(decode_base64("").as_deref(), Some(&[][..]));
+        for bad in ["a", "aG9sY", "aG9s*", "aG=9", "aG9sYQ=", "data:image/png,xx"] {
+            assert_eq!(decode_base64(bad), None, "{bad}");
+        }
+        assert!(decode_cover("aG9sYQ==").is_err());
+    }
+
+    fn wav(path: &Path) {
+        let mut v = Vec::new();
+        v.extend(b"RIFF");
+        v.extend(8036u32.to_le_bytes());
+        v.extend(b"WAVEfmt ");
+        v.extend(16u32.to_le_bytes());
+        v.extend([1, 0, 1, 0]);
+        v.extend(8000u32.to_le_bytes());
+        v.extend(8000u32.to_le_bytes());
+        v.extend([1, 0, 8, 0]);
+        v.extend(b"data");
+        v.extend(8000u32.to_le_bytes());
+        v.resize(8044, 128);
+        std::fs::write(path, v).unwrap();
+    }
+
+    #[test]
+    fn metadata_edit_writes_file_and_survives_rescan() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let audio = root.join("a.wav");
+        wav(&audio);
+        let (mut conn, lib) = scan_into(root, &[], None).unwrap();
+        let id = lib.tracks[0].id;
+        db::set_favorite(&conn, id, true).unwrap();
+        let edit = |title: &str, artist: &str, year, cover: Option<&str>| MetadataEdit {
+            title: title.into(),
+            artist: artist.into(),
+            album: "Disco".into(),
+            year,
+            track_number: Some(7),
+            cover_base64: cover.map(str::to_owned),
+        };
+        // "/9j/4A==" son los primeros bytes de un JPEG.
+        write_metadata(root, &audio, &edit(" Título ", "Artista", Some(1999), Some("/9j/4A=="))).unwrap();
+        let t = refresh_track(&conn, root, &audio, id).unwrap();
+        assert_eq!((t.title.as_str(), t.artist.as_str(), t.album.as_str()), ("Título", "Artista", "Disco"));
+        assert_eq!((t.year, t.track_number, t.favorite), (Some(1999), Some(7), true));
+        assert_eq!(std::fs::read(t.cover_path.unwrap()).unwrap(), [0xFF, 0xD8, 0xFF, 0xE0]);
+        assert_eq!(t.duration_secs, 1);
+
+        // Quitar el año y el artista; la portada se conserva.
+        write_metadata(root, &audio, &edit("Otro", "", None, None)).unwrap();
+        let t = refresh_track(&conn, root, &audio, id).unwrap();
+        assert_eq!((t.title.as_str(), t.artist.as_str(), t.year), ("Otro", "Artista desconocido", None));
+        assert!(t.cover_path.is_some());
+
+        // Un reescaneo desde cero da los mismos datos.
+        let r = scanner::scan(root, &[]).unwrap();
+        db::apply_scan(&mut conn, &r.tracks).unwrap();
+        let again = &db::library(&conn, root).unwrap()[0];
+        assert_eq!((&again.title, &again.artist, &again.album), (&t.title, &t.artist, &t.album));
+
+        // Los errores dejan el archivo como estaba y no quedan copias temporales.
+        let before = std::fs::read(&audio).unwrap();
+        assert!(write_metadata(root, &audio, &edit(" ", "x", None, None)).is_err());
+        assert!(write_metadata(root, &audio, &edit("x", "x", Some(12), None)).is_err());
+        assert!(write_metadata(root, &audio, &edit("x", "x", None, Some("aG9sYQ=="))).is_err());
+        let broken = root.join("rota.mp3");
+        std::fs::write(&broken, b"broken").unwrap();
+        assert!(write_metadata(root, &broken, &edit("x", "x", None, None)).is_err());
+        assert_eq!(std::fs::read(&broken).unwrap(), b"broken");
+        assert_eq!(std::fs::read(&audio).unwrap(), before);
+        assert_eq!(std::fs::read_dir(root.join(".reproductor/tmp")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn metadata_edit_keeps_untouched_fields() {
+        use lofty::tag::{ItemValue, TagExt, TagItem, TagType};
+        let d = tempfile::tempdir().unwrap();
+        let audio = d.path().join("a.wav");
+        wav(&audio);
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.set_title("Codependientes".into());
+        tag.insert_text(ItemKey::AlbumArtist, "José".into());
+        tag.insert_text(ItemKey::RecordingDate, "2019-05-01".into());
+        for a in ["José", "Cami"] {
+            tag.push(TagItem::new(ItemKey::TrackArtist, ItemValue::Text(a.into())));
+        }
+        tag.save_to_path(&audio, WriteOptions::default()).unwrap();
+        let mut edit = MetadataEdit {
+            title: "Codependientes (con Cami)".into(),
+            artist: "José".into(),
+            album: "Nuevo".into(),
+            year: Some(2019),
+            track_number: None,
+            cover_base64: None,
+        };
+        let read = || {
+            let f = lofty::read_from_path(&audio).unwrap();
+            f.primary_tag().unwrap().clone()
+        };
+        write_metadata(d.path(), &audio, &edit).unwrap();
+        let tag = read();
+        assert_eq!(tag.get_string(ItemKey::AlbumTitle), Some("Nuevo"));
+        assert_eq!(tag.get_string(ItemKey::TrackTitle), Some("Codependientes"));
+        assert_eq!(tag.get_string(ItemKey::RecordingDate), Some("2019-05-01"));
+        assert_eq!(tag.get_strings(ItemKey::TrackArtist).count(), 2);
+
+        // Al cambiar el título, lo que se escribió es lo que se ve después.
+        edit.title = "Solo".into();
+        write_metadata(d.path(), &audio, &edit).unwrap();
+        let t = scanner::scan_file(d.path(), &audio).unwrap();
+        assert_eq!((t.title.as_str(), t.artist.as_str()), ("Solo", "José"));
     }
 }

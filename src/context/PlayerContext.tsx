@@ -5,7 +5,8 @@ import { useLibrary } from "./LibraryContext";
 import { useSettings } from "./SettingsContext";
 import { setPlayerTime } from "./PlayerTimeContext";
 import { extractCoverColor } from "../utils/coverColor";
-import type { AmbientColor, SleepTimerMode, SleepTimerState, Track } from "../types";
+import { AudioDspChain } from "../utils/audioDsp";
+import type { AbLoopState, AmbientColor, SleepTimerMode, SleepTimerState, Track, TrackBookmark } from "../types";
 
 export type RepeatMode = "off" | "all" | "one";
 
@@ -48,6 +49,11 @@ interface PlayerActions {
   setShuffle: (on: boolean) => void;
   setRepeat: (mode: RepeatMode) => void;
   setSleepTimer: (mode: SleepTimerMode, minutes?: number) => void;
+  setLoopA: () => void;
+  setLoopB: () => void;
+  clearLoop: () => void;
+  addBookmark: (label: string) => Promise<void>;
+  deleteBookmark: (id: number) => Promise<void>;
   addToQueue: (track: Track) => void;
   removeFromQueue: (index: number) => void;
   reorderQueue: (from: number, to: number) => void;
@@ -73,6 +79,8 @@ interface PlayerCtx extends PlayerActions {
   showDedication: boolean;
   playError: string | null;
   sleepTimer: SleepTimerState;
+  abLoop: AbLoopState;
+  bookmarks: TrackBookmark[];
 }
 
 const Ctx = createContext<PlayerCtx | null>(null);
@@ -191,13 +199,15 @@ function pickLocalRadioTracks(seed: Track | undefined, queueIds: number[], map: 
 
 export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const { library } = useLibrary();
-  const { localRadioEnabled, dynamicColorEnabled } = useSettings();
+  const { localRadioEnabled, dynamicColorEnabled, eq, autoResumeBt } = useSettings();
   const [state, setState] = useState<PlayerState>(EMPTY);
   const [volume, setVolume] = useState(savedVolume);
   const [showQueue, setShowQueue] = useState(false);
   const [showVinyl, setShowVinyl] = useState(false);
   const [previewTrack, setPreviewTrack] = useState<Track | null>(null);
   const [ambientColor, setAmbientColor] = useState<AmbientColor | null>(null);
+  const [abLoop, setAbLoop] = useState<AbLoopState>({ a: null, b: null, active: false });
+  const [bookmarks, setBookmarks] = useState<TrackBookmark[]>([]);
 
   const trackMap = useMemo(
     () => new Map((library?.tracks ?? []).map((t) => [t.id, t] as const)),
@@ -206,6 +216,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
   const useNative = useMemo(() => isAndroid(), []);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const dspRef = useRef<AudioDspChain | null>(null);
+  const eqRef = useRef(eq);
+  const abLoopRef = useRef(abLoop);
+  const sleepFadeRef = useRef<number | undefined>(undefined);
+  const sleepAlbumRef = useRef<string | null>(null);
+  const recordedPlayTrackRef = useRef<number | null>(null);
+  const playAccumRef = useRef<number>(0);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const previewTimerRef = useRef<number | undefined>(undefined);
   const previewWasPlayingRef = useRef(false);
@@ -226,6 +243,14 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     localRadioRef.current = localRadioEnabled;
   }, [localRadioEnabled]);
+
+  useEffect(() => {
+    eqRef.current = eq;
+  }, [eq]);
+
+  useEffect(() => {
+    abLoopRef.current = abLoop;
+  }, [abLoop]);
 
   // Las acciones solo usan refs, por eso basta con crearlas una vez.
   const [{ actions, update, onEnded, onError, onPlaying, applyNativeSnapshot, persistNow }] = useState(() => {
@@ -317,6 +342,24 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       }
       if (autoPlay) resume();
       persistNow(startPositionSecs);
+      if (dspRef.current && audio) {
+        dspRef.current.applyEq(eqRef.current, audio, track.replayGainDb);
+        if (eqRef.current.crossfadeSecs > 0 && startPositionSecs === 0) {
+          const targetVol = volumeRef.current;
+          const fadeMs = Math.min(eqRef.current.crossfadeSecs * 350, 2000);
+          audio.volume = Math.max(0.05, targetVol * 0.15);
+          const steps = 12;
+          let step = 0;
+          const id = window.setInterval(() => {
+            step += 1;
+            const frac = step / steps;
+            if (audioRef.current) {
+              audioRef.current.volume = Math.min(targetVol, targetVol * (0.15 + 0.85 * frac));
+            }
+            if (step >= steps) window.clearInterval(id);
+          }, fadeMs / steps);
+        }
+      }
     };
 
     const resume = () => {
@@ -324,6 +367,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         void nativeAndroid.play().catch((e) => update({ playError: String(e) }));
         return;
       }
+      dspRef.current?.resumeIfNeeded();
       // Los archivos danados avisan por el evento "error"; aqui solo queda el bloqueo de audio.
       audioRef.current?.play().catch((e: unknown) => {
         if (e instanceof DOMException && e.name === "NotAllowedError") {
@@ -379,6 +423,16 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         update({ isPlaying: false, sleepTimer: NO_SLEEP });
         persistNow(0);
         return;
+      }
+      if (s.sleepTimer.mode === "end_of_album") {
+        const curTrack = s.currentId !== null ? mapRef.current.get(s.currentId) : undefined;
+        const nextTrack = s.index + 1 < s.queue.length ? mapRef.current.get(s.queue[s.index + 1]) : undefined;
+        if (!nextTrack || (curTrack && nextTrack.album !== curTrack.album)) {
+          update({ isPlaying: false, sleepTimer: NO_SLEEP });
+          sleepAlbumRef.current = null;
+          persistNow(0);
+          return;
+        }
       }
       if (s.repeat === "one" && audioRef.current) {
         audioRef.current.currentTime = 0;
@@ -631,6 +685,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       },
       setSleepTimer(mode, minutes) {
         window.clearTimeout(sleepTimerId.current);
+        window.clearInterval(sleepFadeRef.current);
+        if (audioRef.current) audioRef.current.volume = volumeRef.current;
         if (useNative) {
           const endsAt = mode === "timed" && minutes ? Date.now() + minutes * 60_000 : null;
           update({ sleepTimer: { mode, endsAt } });
@@ -639,17 +695,61 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         }
         if (mode === "timed" && minutes && minutes > 0) {
           const ms = minutes * 60_000;
-          update({ sleepTimer: { mode: "timed", endsAt: Date.now() + ms } });
+          const endsAt = Date.now() + ms;
+          update({ sleepTimer: { mode: "timed", endsAt } });
+          sleepFadeRef.current = window.setInterval(() => {
+            const rem = endsAt - Date.now();
+            if (rem > 0 && rem <= 20_000 && audioRef.current) {
+              audioRef.current.volume = Math.max(0, volumeRef.current * (rem / 20_000));
+            }
+            if (rem <= 0) window.clearInterval(sleepFadeRef.current);
+          }, 500);
           sleepTimerId.current = window.setTimeout(() => {
+            window.clearInterval(sleepFadeRef.current);
             audioRef.current?.pause();
+            if (audioRef.current) audioRef.current.volume = volumeRef.current;
             update({ isPlaying: false, sleepTimer: NO_SLEEP });
             persistNow();
           }, ms);
         } else if (mode === "end_of_track") {
           update({ sleepTimer: { mode: "end_of_track", endsAt: null } });
+        } else if (mode === "end_of_album") {
+          const cur = stateRef.current.currentId !== null ? mapRef.current.get(stateRef.current.currentId) : undefined;
+          sleepAlbumRef.current = cur?.album ?? null;
+          update({ sleepTimer: { mode: "end_of_album", endsAt: null } });
         } else {
+          sleepAlbumRef.current = null;
           update({ sleepTimer: NO_SLEEP });
         }
+      },
+      setLoopA() {
+        const a = lastTimeRef.current;
+        setAbLoop((prev) => ({
+          a,
+          b: prev.b !== null && prev.b > a + 0.5 ? prev.b : null,
+          active: Boolean(prev.b !== null && prev.b > a + 0.5),
+        }));
+      },
+      setLoopB() {
+        const b = lastTimeRef.current;
+        setAbLoop((prev) => {
+          const a = prev.a ?? 0;
+          if (b <= a + 0.5) return prev;
+          return { a, b, active: true };
+        });
+      },
+      clearLoop() {
+        setAbLoop({ a: null, b: null, active: false });
+      },
+      async addBookmark(label) {
+        const id = stateRef.current.currentId;
+        if (id === null) return;
+        const created = await api.addTrackBookmark(id, lastTimeRef.current, label);
+        setBookmarks((prev) => [...prev, created].sort((a, b) => a.timeSecs - b.timeSecs));
+      },
+      async deleteBookmark(id) {
+        await api.deleteTrackBookmark(id).catch(() => {});
+        setBookmarks((prev) => prev.filter((b) => b.id !== id));
       },
       addToQueue(track) {
         const s = stateRef.current;
@@ -721,10 +821,19 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     }
     const audio = new Audio();
     audio.preload = "auto";
+    audio.crossOrigin = "anonymous";
     audioRef.current = audio;
+    const dsp = new AudioDspChain();
+    dsp.attach(audio);
+    dspRef.current = dsp;
     const onTime = () => {
       lastTimeRef.current = audio.currentTime;
       setPlayerTime(audio.currentTime, audio.duration);
+      const loop = abLoopRef.current;
+      if (loop.active && loop.a !== null && loop.b !== null && audio.currentTime >= loop.b) {
+        audio.currentTime = loop.a;
+        lastTimeRef.current = loop.a;
+      }
       const now = Date.now();
       if (now - lastSaveMsRef.current > 5000) {
         lastSaveMsRef.current = now;
@@ -744,8 +853,11 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     return () => {
       window.clearTimeout(skipTimer.current);
       window.clearTimeout(sleepTimerId.current);
+      window.clearInterval(sleepFadeRef.current);
       window.clearTimeout(previewTimerRef.current);
       previewAudioRef.current?.pause();
+      dsp.dispose();
+      dspRef.current = null;
       audio.removeEventListener("timeupdate", onTime);
       audio.removeEventListener("durationchange", onTime);
       audio.removeEventListener("playing", onPlaying);
@@ -832,6 +944,91 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
   const currentTrack = state.currentId === null ? null : (trackMap.get(state.currentId) ?? null);
 
+  // Sincronizar EQ, Speed, Slowed+Reverb, Crossfade, ReplayGain y Bluetooth Auto-Resume
+  useEffect(() => {
+    const gainDb = eq.replayGainEnabled && typeof currentTrack?.replayGainDb === "number" ? currentTrack.replayGainDb : 0;
+    const gainLinear = Math.max(0.2, Math.min(2.0, Math.pow(10, gainDb / 20)));
+    if (useNative) {
+      const pitch = eq.slowedReverb ? 0.85 : eq.pitchPreserve ? 1.0 : eq.speed;
+      const speed = eq.slowedReverb ? Math.min(eq.speed, 0.86) : eq.speed;
+      void nativeAndroid.setEqualizer(eq.enabled, eq.bands, eq.bassBoost * 10).catch(() => {});
+      void nativeAndroid.setPlaybackParams(speed, pitch).catch(() => {});
+      void nativeAndroid.setAudioOptions(gainLinear, eq.crossfadeSecs, autoResumeBt).catch(() => {});
+      return;
+    }
+    dspRef.current?.applyEq(eq, audioRef.current, currentTrack?.replayGainDb);
+  }, [eq, autoResumeBt, currentTrack?.id, currentTrack?.replayGainDb, useNative]);
+
+  // Reset A-B Loop y cargar bookmarks al cambiar de canción
+  useEffect(() => {
+    setAbLoop({ a: null, b: null, active: false });
+    recordedPlayTrackRef.current = null;
+    playAccumRef.current = 0;
+    if (!currentTrack) {
+      setBookmarks([]);
+      return;
+    }
+    let active = true;
+    void api
+      .getTrackBookmarks(currentTrack.id)
+      .then((list) => {
+        if (active) setBookmarks(list);
+      })
+      .catch(() => {
+        if (active) setBookmarks([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [currentTrack?.id]);
+
+  // Registrar reproducción en play_history después de 15s (o al 50% en pistas cortas)
+  useEffect(() => {
+    if (!state.isPlaying || !currentTrack) return;
+    const threshold = Math.min(15, Math.max(3, Math.floor((currentTrack.durationSecs || 15) * 0.5)));
+    const id = window.setInterval(() => {
+      playAccumRef.current += 1;
+      if (recordedPlayTrackRef.current === currentTrack.id) return;
+      if (playAccumRef.current >= threshold) {
+        recordedPlayTrackRef.current = currentTrack.id;
+        void api.recordPlay(currentTrack.id, Math.max(playAccumRef.current, Math.round(currentTrack.durationSecs))).catch(() => {});
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [state.isPlaying, currentTrack?.id, currentTrack?.durationSecs]);
+
+  // A-B Loop en Android (donde el progreso viene del snapshot nativo)
+  useEffect(() => {
+    if (!useNative || !state.isPlaying || !abLoop.active || abLoop.a === null || abLoop.b === null) return;
+    const id = window.setInterval(() => {
+      if (lastTimeRef.current >= abLoop.b!) {
+        actions.seek(abLoop.a!);
+      }
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [useNative, state.isPlaying, abLoop, actions]);
+
+  // Escuchar acciones de System Tray en Windows
+  useEffect(() => {
+    if (useNative) return;
+    let active = true;
+    let unsub: (() => void) | undefined;
+    void api
+      .onTrayAction((act) => {
+        if (act === "toggle") actions.togglePlay();
+        else if (act === "next") actions.next();
+        else if (act === "prev") actions.prev();
+      })
+      .then((fn) => {
+        if (active) unsub = fn;
+        else fn();
+      });
+    return () => {
+      active = false;
+      unsub?.();
+    };
+  }, [useNative, actions]);
+
   // Extraer color ambiental dominante de la portada actual
   useEffect(() => {
     if (!dynamicColorEnabled || !currentTrack?.coverPath) {
@@ -911,8 +1108,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       showDedication: state.showDedication,
       playError: state.playError,
       sleepTimer: state.sleepTimer,
+      abLoop,
+      bookmarks,
     }),
-    [actions, currentTrack, previewTrack, ambientColor, state, trackMap, volume, showQueue, showVinyl]
+    [actions, currentTrack, previewTrack, ambientColor, state, trackMap, volume, showQueue, showVinyl, abLoop, bookmarks]
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

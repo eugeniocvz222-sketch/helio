@@ -2,7 +2,9 @@ package com.reproductor.app
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
 import android.content.ComponentName
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -13,7 +15,9 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.Settings
+import android.util.Base64
 import android.webkit.WebView
 import androidx.activity.result.ActivityResult
 import androidx.core.app.ActivityCompat
@@ -35,6 +39,7 @@ import com.google.common.util.concurrent.ListenableFuture
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
@@ -359,6 +364,150 @@ class ReproductorPlugin(private val activity: Activity) : Plugin(activity) {
         val minutes = args.optInt("minutes", 0)
         PlaybackService.setSleepTimer(mode, minutes)
         invoke.resolve(JSObject())
+    }
+
+    @Command
+    fun setEqualizer(invoke: Invoke) {
+        val args = invoke.getArgs()
+        val arr = args.optJSONArray("bands")
+        if (arr == null) {
+            invoke.reject("Bandas del ecualizador inválidas.")
+            return
+        }
+        val bands = FloatArray(arr.length()) { i -> arr.optDouble(i, 0.0).toFloat() }
+        PlaybackService.setEqualizer(
+            args.optBoolean("enabled", false),
+            bands,
+            args.optInt("bassBoost", 0)
+        )
+        invoke.resolve(JSObject())
+    }
+
+    @Command
+    fun setPlaybackParams(invoke: Invoke) {
+        val args = invoke.getArgs()
+        PlaybackService.setPlaybackParams(
+            args.optDouble("speed", 1.0).toFloat(),
+            args.optDouble("pitch", 1.0).toFloat()
+        )
+        invoke.resolve(JSObject())
+    }
+
+    @Command
+    fun setAudioOptions(invoke: Invoke) {
+        val args = invoke.getArgs()
+        PlaybackService.setAudioOptions(
+            args.optDouble("replayGainLinear", 1.0).toFloat(),
+            args.optInt("crossfadeSecs", 0),
+            args.optBoolean("autoResumeBt", false)
+        )
+        invoke.resolve(JSObject())
+    }
+
+    private fun sanitizePngName(raw: String): String {
+        val base = raw.substringAfterLast('/').substringAfterLast('\\')
+            .replace(Regex("[\\p{Cntrl}:*?\"<>|]"), "_")
+            .trim()
+            .let { if (it.endsWith(".png", ignoreCase = true)) it.dropLast(4) else it }
+            .trim('.', ' ')
+            .take(80)
+        return "${base.ifEmpty { "Helio" }}.png"
+    }
+
+    private fun isPng(bytes: ByteArray): Boolean {
+        return bytes.size > 8 &&
+            bytes[0] == 0x89.toByte() &&
+            bytes[1] == 'P'.code.toByte() &&
+            bytes[2] == 'N'.code.toByte() &&
+            bytes[3] == 'G'.code.toByte()
+    }
+
+    /** Guarda el PNG y devuelve la ruta (o URI) para la interfaz y la URI para compartir. */
+    private fun savePng(bytes: ByteArray, filename: String): Pair<String, Uri> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = activity.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, filename)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                put(
+                    MediaStore.Images.Media.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_PICTURES}/Helio"
+                )
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IOException("MediaStore insert failed")
+            try {
+                val stream = resolver.openOutputStream(uri)
+                    ?: throw IOException("MediaStore stream unavailable")
+                stream.use { it.write(bytes) }
+                val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                resolver.update(uri, done, null, null)
+            } catch (e: Exception) {
+                resolver.delete(uri, null, null)
+                throw e
+            }
+            return Pair(uri.toString(), uri)
+        }
+
+        val picturesDir = activity.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+            ?: throw IOException("External storage unavailable")
+        val dir = File(picturesDir, "Helio")
+        if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Could not create folder")
+        val file = File(dir, filename)
+        file.writeBytes(bytes)
+        val uri = FileProvider.getUriForFile(
+            activity,
+            "${activity.packageName}.fileprovider",
+            file
+        )
+        return Pair(file.absolutePath, uri)
+    }
+
+    @Command
+    fun saveOrShareImage(invoke: Invoke) {
+        val args = invoke.getArgs()
+        val base64Png = args.optString("base64Png", "")
+        val filename = sanitizePngName(args.optString("filename", ""))
+        val share = args.optBoolean("share", false)
+
+        bgExecutor.execute {
+            try {
+                val bytes = Base64.decode(
+                    base64Png.trim().removePrefix("data:image/png;base64,"),
+                    Base64.DEFAULT
+                )
+                if (!isPng(bytes)) {
+                    invoke.reject("La imagen no es válida.")
+                    return@execute
+                }
+                val (savedPath, uri) = savePng(bytes, filename)
+                val response = JSObject().apply { put("path", savedPath) }
+                if (!share) {
+                    invoke.resolve(response)
+                    return@execute
+                }
+
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "image/png"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    clipData = ClipData.newRawUri(filename, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                mainHandler.post {
+                    try {
+                        activity.startActivity(Intent.createChooser(sendIntent, "Compartir imagen"))
+                        invoke.resolve(response)
+                    } catch (_: Exception) {
+                        invoke.reject("La imagen se guardó, pero no se pudo abrir el menú para compartir.")
+                    }
+                }
+            } catch (_: IllegalArgumentException) {
+                invoke.reject("La imagen no es válida.")
+            } catch (_: Exception) {
+                invoke.reject("No se pudo guardar la imagen.")
+            }
+        }
     }
 
     @Command

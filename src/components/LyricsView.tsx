@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
+import { useLibrary } from "../context/LibraryContext";
 import { usePlayer } from "../context/PlayerContext";
 import { usePlayerTime } from "../context/PlayerTimeContext";
 import { useSettings } from "../context/SettingsContext";
-import { IconMaximize, IconShare } from "../Icons";
+import { IconDownload, IconMaximize, IconShare } from "../Icons";
 import { parseLrc } from "../utils";
 
 interface Props {
@@ -12,11 +13,15 @@ interface Props {
 
 export default function LyricsView({ trackId }: Props) {
   const { seek } = usePlayer();
+  const { getTrack } = useLibrary();
   const { setShowKaraoke, setLyricsCardTrackId } = useSettings();
   const { currentTime } = usePlayerTime();
   const [raw, setRaw] = useState<string | null>(null);
   const [loadedId, setLoadedId] = useState<number | null>(null);
+  const [fetchingLrc, setFetchingLrc] = useState(false);
+  const [fetchMsg, setFetchMsg] = useState<string | null>(null);
   const activeRef = useRef<HTMLButtonElement | null>(null);
+  const track = getTrack(trackId);
 
   useEffect(() => {
     let active = true;
@@ -58,6 +63,38 @@ export default function LyricsView({ trackId }: Props) {
     }
   }, [activeIndex]);
 
+  const downloadFromLrclib = async () => {
+    if (!track || fetchingLrc) return;
+    setFetchingLrc(true);
+    setFetchMsg(null);
+    try {
+      const params = new URLSearchParams({
+        track_name: track.title,
+        artist_name: track.artist,
+      });
+      if (track.album) params.set("album_name", track.album);
+      if (track.durationSecs > 0) params.set("duration", String(Math.round(track.durationSecs)));
+      const res = await fetch(`https://lrclib.net/api/get?${params.toString()}`);
+      if (!res.ok) {
+        setFetchMsg("No se encontró en LRCLIB.");
+        return;
+      }
+      const data = (await res.json()) as { syncedLyrics?: string | null; plainLyrics?: string | null };
+      const text = data.syncedLyrics || data.plainLyrics;
+      if (!text) {
+        setFetchMsg("No se encontró en LRCLIB.");
+        return;
+      }
+      await api.saveLyrics(track.id, text);
+      setRaw(text);
+      setFetchMsg("Letra guardada en tu carpeta (.lrc).");
+    } catch {
+      setFetchMsg("Sin conexión o error consultando LRCLIB.");
+    } finally {
+      setFetchingLrc(false);
+    }
+  };
+
   if (loadedId !== trackId) {
     return <div className="lyrics-empty">Buscando letra…</div>;
   }
@@ -66,7 +103,17 @@ export default function LyricsView({ trackId }: Props) {
     return (
       <div className="lyrics-empty">
         <p>No se encontró letra para esta canción.</p>
-        <p className="lyrics-hint">Coloca un archivo .lrc o .txt con el mismo nombre junto al audio.</p>
+        <p className="lyrics-hint">Coloca un archivo .lrc o .txt junto al audio o descárgala en 1 clic:</p>
+        <button
+          className="btn-primary"
+          disabled={fetchingLrc || !track}
+          onClick={() => void downloadFromLrclib()}
+          style={{ marginTop: 12 }}
+        >
+          <IconDownload width={15} height={15} />{" "}
+          {fetchingLrc ? "Buscando en LRCLIB…" : "Descargar letra (.lrc)"}
+        </button>
+        {fetchMsg && <p className="lyrics-hint" style={{ marginTop: 8 }}>{fetchMsg}</p>}
       </div>
     );
   }

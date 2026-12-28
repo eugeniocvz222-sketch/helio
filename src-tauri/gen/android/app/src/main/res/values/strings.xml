@@ -1,4 +1,10 @@
 <resources>
     <string name="app_name">Helio</string>
     <string name="main_activity_title">Helio</string>
+    <string name="widget_description">Controla la música de Helio</string>
+    <string name="widget_idle">Toca para abrir tu música</string>
+    <string name="widget_prev">Anterior</string>
+    <string name="widget_play">Reproducir</string>
+    <string name="widget_pause">Pausar</string>
+    <string name="widget_next">Siguiente</string>
 </resources>

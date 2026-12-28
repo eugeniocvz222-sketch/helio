@@ -24,6 +24,16 @@ interface LibraryCtx {
   setTrackMoods: (id: number, moods: string[]) => Promise<void>;
   exportBackup: () => Promise<string | undefined>;
   importBackup: (json: string) => Promise<ImportSummary | undefined>;
+  updateTrackMetadata: (payload: {
+    trackId: number;
+    title: string;
+    artist: string;
+    album: string;
+    year: number | null;
+    trackNumber: number | null;
+    coverBase64: string | null;
+  }) => Promise<Track>;
+  refreshLibrary: () => Promise<void>;
   getTrack: (id: number) => Track | undefined;
 }
 
@@ -200,6 +210,31 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     [attempt]
   );
 
+  const doUpdateMetadata = useCallback(
+    async (payload: {
+      trackId: number;
+      title: string;
+      artist: string;
+      album: string;
+      year: number | null;
+      trackNumber: number | null;
+      coverBase64: string | null;
+    }) => {
+      const updated = await api.updateTrackMetadata(payload);
+      patchTrack(updated.id, updated);
+      return updated;
+    },
+    [patchTrack]
+  );
+
+  const refreshLibrary = useCallback(async () => {
+    await attempt(async () => {
+      const [lib, pls] = await Promise.all([api.getLibrary(), api.listPlaylists()]);
+      setLibrary(lib);
+      setPlaylists(pls);
+    });
+  }, [attempt]);
+
   const trackMap = useMemo(
     () => new Map((library?.tracks ?? []).map((t) => [t.id, t] as const)),
     [library]
@@ -228,6 +263,8 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         setTrackMoods: doSetTrackMoods,
         exportBackup: doExportBackup,
         importBackup: doImportBackup,
+        updateTrackMetadata: doUpdateMetadata,
+        refreshLibrary,
         getTrack,
       }}
     >

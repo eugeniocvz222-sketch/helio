@@ -59,6 +59,10 @@ export interface NativeInstallResult {
   status: "installing" | "needs_install_permission" | "restarting";
 }
 
+export interface NativeSaveImageResult {
+  path: string;
+}
+
 export const nativeAndroid = {
   setQueue: (payload: {
     tracks: NativeTrackItem[];
@@ -75,6 +79,29 @@ export const nativeAndroid = {
   setRepeat: (mode: "off" | "all" | "one") => invoke<void>("android_set_repeat", { mode }),
   setSleepTimer: (mode: SleepTimerMode, minutes?: number) =>
     invoke<void>("android_set_sleep_timer", { mode, minutes: minutes ?? 0 }),
+  setEqualizer: (enabled: boolean, bands: number[], bassBoost: number) =>
+    invoke<void>("android_set_equalizer", {
+      enabled,
+      bands,
+      bassBoost: Math.max(0, Math.min(1000, Math.round(bassBoost))),
+    }),
+  setPlaybackParams: (speed: number, pitch: number) =>
+    invoke<void>("android_set_playback_params", {
+      speed: Math.max(0.5, Math.min(2.0, speed)),
+      pitch: Math.max(0.5, Math.min(2.0, pitch)),
+    }),
+  setAudioOptions: (replayGainLinear: number, crossfadeSecs: number, autoResumeBt: boolean) =>
+    invoke<void>("android_set_audio_options", {
+      replayGainLinear: Math.max(0.2, Math.min(2.0, replayGainLinear)),
+      crossfadeSecs: Math.max(0, Math.min(12, Math.round(crossfadeSecs))),
+      autoResumeBt,
+    }),
+  saveOrShareImage: (base64Png: string, filename: string, share: boolean) =>
+    invoke<NativeSaveImageResult>("android_save_or_share_image", {
+      base64Png,
+      filename,
+      share,
+    }),
   getState: () => invoke<NativePlayerSnapshot>("android_get_state"),
   checkStoragePermission: () => invoke<NativeStorageStatus>("android_check_storage_permission"),
   requestStoragePermission: () => invoke<NativeStorageStatus>("android_request_storage_permission"),

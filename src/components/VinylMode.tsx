@@ -3,7 +3,7 @@ import { api } from "../api";
 import { useLibrary } from "../context/LibraryContext";
 import { usePlayer, type RepeatMode } from "../context/PlayerContext";
 import { useSettings } from "../context/SettingsContext";
-import { findAlternateVersions, formatAudioSpecs, isLosslessTrack } from "../utils";
+import { findAlternateVersions, formatAudioSpecs, formatTime, isLosslessTrack } from "../utils";
 import AudioVisualizer from "./AudioVisualizer";
 import DefaultCover from "./DefaultCover";
 import LyricsView from "./LyricsView";
@@ -11,8 +11,10 @@ import Snow from "./Snow";
 import { Petals } from "./Sunflower";
 import WaveformSeekbar from "./WaveformSeekbar";
 import {
+  IconBookmark,
   IconCar,
   IconChevronDown,
+  IconEdit,
   IconFileText,
   IconHeart,
   IconImage,
@@ -26,7 +28,9 @@ import {
   IconShuffle,
   IconSkipBack,
   IconSkipForward,
+  IconSliders,
   IconTag,
+  IconTrash,
   IconX,
 } from "../Icons";
 
@@ -41,14 +45,18 @@ export default function VinylMode() {
     visualizerEnabled,
     setShowSleepTimer,
     setShowDriveMode,
+    setShowEq,
+    setEditMetadataTrackId,
     setInfoTrackId,
     setBookletTrackId,
     setMoodTrackId,
   } = useSettings();
   const [showLyrics, setShowLyrics] = useState(false);
   const [waveform, setWaveform] = useState<number[] | null>(null);
+  const [bmLabel, setBmLabel] = useState("");
   const touchStartX = useRef<number | null>(null);
   const touchStartY = useRef<number | null>(null);
+  const lastTapRef = useRef<number>(0);
 
   const track = p.currentTrack;
   const altVersions = useMemo(
@@ -82,10 +90,25 @@ export default function VinylMode() {
     const dy = t.clientY - touchStartY.current;
     touchStartX.current = null;
     touchStartY.current = null;
+    if (dy > 85 && dy > Math.abs(dx) * 1.4) {
+      p.setShowVinyl(false);
+      return;
+    }
     if (Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.4) {
       if (dx < 0) p.next();
       else p.prev();
     }
+  };
+
+  const handleCoverTap = () => {
+    const now = Date.now();
+    if (now - lastTapRef.current < 280) {
+      lastTapRef.current = 0;
+      void setFavorite(track.id, !track.favorite);
+      return;
+    }
+    lastTapRef.current = now;
+    p.togglePlay();
   };
 
   return (
@@ -120,6 +143,22 @@ export default function VinylMode() {
             title="Etiquetas de ánimo"
           >
             <IconTag />
+          </button>
+          <button
+            className="vinyl-tool-btn"
+            onClick={() => setShowEq(true)}
+            aria-label="Ecualizador"
+            title="Ecualizador"
+          >
+            <IconSliders />
+          </button>
+          <button
+            className="vinyl-tool-btn"
+            onClick={() => setEditMetadataTrackId(track.id)}
+            aria-label="Editar metadatos"
+            title="Editar metadatos"
+          >
+            <IconEdit />
           </button>
           <button
             className="vinyl-tool-btn"
@@ -173,7 +212,7 @@ export default function VinylMode() {
         <button
           type="button"
           className={`vinyl-disc-wrap${p.isPlaying ? " playing" : ""}`}
-          onClick={p.togglePlay}
+          onClick={handleCoverTap}
           aria-label={p.isPlaying ? "Pausar canción" : "Reproducir canción"}
         >
           {visualizerEnabled && (
@@ -228,6 +267,53 @@ export default function VinylMode() {
           fallbackDuration={track.durationSecs}
           onWaveformLoaded={setWaveform}
         />
+        <div className="vinyl-ab-bar">
+          <button className={`mini-chip-btn${p.abLoop.a !== null ? " active" : ""}`} onClick={p.setLoopA}>
+            A{p.abLoop.a !== null ? ` ${formatTime(p.abLoop.a)}` : ""}
+          </button>
+          <button className={`mini-chip-btn${p.abLoop.b !== null ? " active" : ""}`} onClick={p.setLoopB}>
+            B{p.abLoop.b !== null ? ` ${formatTime(p.abLoop.b)}` : ""}
+          </button>
+          {(p.abLoop.a !== null || p.abLoop.b !== null) && (
+            <button className="mini-chip-btn" onClick={p.clearLoop}>Quitar loop</button>
+          )}
+          <input
+            className="bm-inline-input"
+            value={bmLabel}
+            onChange={(e) => setBmLabel(e.target.value)}
+            placeholder="Marcador…"
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                void p.addBookmark(bmLabel.trim() || "Marcador");
+                setBmLabel("");
+              }
+            }}
+          />
+          <button
+            className="mini-chip-btn active"
+            onClick={() => {
+              void p.addBookmark(bmLabel.trim() || "Marcador");
+              setBmLabel("");
+            }}
+            aria-label="Fijar marcador"
+          >
+            <IconBookmark width={12} height={12} /> Fijar
+          </button>
+        </div>
+        {p.bookmarks.length > 0 && (
+          <div className="vinyl-bm-list">
+            {p.bookmarks.map((bm) => (
+              <span key={bm.id} className="bm-chip">
+                <button onClick={() => p.seek(bm.timeSecs)}>
+                  <strong>{formatTime(bm.timeSecs)}</strong> {bm.label}
+                </button>
+                <button className="bm-del" onClick={() => void p.deleteBookmark(bm.id)} aria-label="Eliminar marcador">
+                  <IconTrash width={11} height={11} />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
         <div className="vinyl-buttons">
           <button
             className={p.shuffle ? "active-toggle" : ""}

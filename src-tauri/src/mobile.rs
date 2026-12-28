@@ -39,6 +39,37 @@ mod android {
         apk_url: String,
     }
 
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct EqualizerPayload {
+        enabled: bool,
+        bands: Vec<f64>,
+        bass_boost: i32,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PlaybackParamsPayload {
+        speed: f64,
+        pitch: f64,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct AudioOptionsPayload {
+        replay_gain_linear: f64,
+        crossfade_secs: i32,
+        auto_resume_bt: bool,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SaveImagePayload {
+        base64_png: String,
+        filename: String,
+        share: bool,
+    }
+
     #[derive(Deserialize, Serialize)]
     #[serde(rename_all = "camelCase")]
     pub struct FolderPickResult {
@@ -227,6 +258,78 @@ mod android {
         state
             .0
             .run_mobile_plugin_async("downloadAndInstallUpdate", UpdateUrlPayload { apk_url })
+            .await
+            .map_err(err)
+    }
+
+    #[tauri::command]
+    pub async fn android_set_equalizer(
+        enabled: bool,
+        bands: Vec<f64>,
+        bass_boost: i32,
+        state: State<'_, MobileState<tauri::Wry>>,
+    ) -> Result<(), String> {
+        let _: Value = state
+            .0
+            .run_mobile_plugin_async("setEqualizer", EqualizerPayload { enabled, bands, bass_boost })
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub async fn android_set_playback_params(
+        speed: f64,
+        pitch: f64,
+        state: State<'_, MobileState<tauri::Wry>>,
+    ) -> Result<(), String> {
+        let _: Value = state
+            .0
+            .run_mobile_plugin_async("setPlaybackParams", PlaybackParamsPayload { speed, pitch })
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub async fn android_set_audio_options(
+        replay_gain_linear: f64,
+        crossfade_secs: i32,
+        auto_resume_bt: bool,
+        state: State<'_, MobileState<tauri::Wry>>,
+    ) -> Result<(), String> {
+        let _: Value = state
+            .0
+            .run_mobile_plugin_async(
+                "setAudioOptions",
+                AudioOptionsPayload {
+                    replay_gain_linear,
+                    crossfade_secs,
+                    auto_resume_bt,
+                },
+            )
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub async fn android_save_or_share_image(
+        base64_png: String,
+        filename: String,
+        share: bool,
+        state: State<'_, MobileState<tauri::Wry>>,
+    ) -> Result<Value, String> {
+        state
+            .0
+            .run_mobile_plugin_async(
+                "saveOrShareImage",
+                SaveImagePayload {
+                    base64_png,
+                    filename,
+                    share,
+                },
+            )
             .await
             .map_err(err)
     }

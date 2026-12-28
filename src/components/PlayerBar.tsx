@@ -21,6 +21,7 @@ import {
   IconMoon,
   IconSettings,
   IconCar,
+  IconSliders,
 } from "../Icons";
 
 const NEXT_REPEAT: Record<RepeatMode, RepeatMode> = { off: "all", all: "one", one: "off" };
@@ -65,7 +66,7 @@ function MiniProgress() {
 export default function PlayerBar() {
   const p = usePlayer();
   const { setFavorite } = useLibrary();
-  const { isMobile, setShowSleepTimer, setShowSettings, setShowDriveMode } = useSettings();
+  const { isMobile, eq, setShowSleepTimer, setShowSettings, setShowDriveMode, setShowEq } = useSettings();
   const track = p.currentTrack;
   const muted = p.volume === 0;
 
@@ -215,6 +216,14 @@ export default function PlayerBar() {
           title="Modo conducción / bolsillo"
         >
           <IconCar />
+        </button>
+        <button
+          aria-label="Ecualizador"
+          className={eq.enabled || eq.slowedReverb ? "active-toggle" : ""}
+          onClick={() => setShowEq(true)}
+          title="Ecualizador y Audio DSP"
+        >
+          <IconSliders />
         </button>
         <button
           aria-label="Temporizador de apagado"

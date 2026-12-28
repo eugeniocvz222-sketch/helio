@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useLibrary } from "../context/LibraryContext";
+import { useSettings } from "../context/SettingsContext";
 import {
   IconHome,
   IconMusic,
@@ -13,6 +14,10 @@ import {
   IconRefresh,
   IconFolderOpen,
   IconTag,
+  IconSparkles,
+  IconChart,
+  IconSliders,
+  IconWifi,
 } from "../Icons";
 import Modal from "./Modal";
 import Sunflower from "./Sunflower";
@@ -25,6 +30,8 @@ export type View =
   | "favorites"
   | "dedications"
   | "moods"
+  | "smart"
+  | "wrapped"
   | "playlist";
 
 interface Props {
@@ -35,6 +42,7 @@ interface Props {
 
 export default function Sidebar({ view, playlistId, onNavigate: nav }: Props) {
   const { playlists, loading, scanProgress, createPlaylist, renamePlaylist, deletePlaylist, rescan, chooseFolder } = useLibrary();
+  const { setShowEq, setShowWifiSync } = useSettings();
   const [confirmDelete, setConfirmDelete] = useState<number | null>(null);
   const [renamingId, setRenamingId] = useState<number | null>(null);
   const [renameText, setRenameText] = useState("");
@@ -82,6 +90,12 @@ export default function Sidebar({ view, playlistId, onNavigate: nav }: Props) {
         </button>
         <button className={`nav-item${view === "moods" ? " active" : ""}`} onClick={() => nav("moods")}>
           <IconTag /> <span>Ánimos</span>
+        </button>
+        <button className={`nav-item${view === "smart" ? " active" : ""}`} onClick={() => nav("smart")}>
+          <IconSparkles /> <span>Inteligentes</span>
+        </button>
+        <button className={`nav-item${view === "wrapped" ? " active" : ""}`} onClick={() => nav("wrapped")}>
+          <IconChart /> <span>Helio Wrapped</span>
         </button>
       </div>
 
@@ -165,6 +179,12 @@ export default function Sidebar({ view, playlistId, onNavigate: nav }: Props) {
 
       <div className="sidebar-actions">
         <Sunflower className="sidebar-flower" />
+        <button className="sidebar-action-btn" onClick={() => setShowEq(true)}>
+          <IconSliders /> <span>Ecualizador y Audio</span>
+        </button>
+        <button className="sidebar-action-btn" onClick={() => setShowWifiSync(true)}>
+          <IconWifi /> <span>Sincronizar Wi-Fi</span>
+        </button>
         <button className="sidebar-action-btn" onClick={rescan} disabled={loading}>
           <IconRefresh />{" "}
           <span>

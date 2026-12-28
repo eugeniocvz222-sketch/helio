@@ -1,6 +1,18 @@
 import { createContext, useContext, useEffect, useState } from "react";
+import type { EqSettings, HelioTheme } from "../types";
 
 const STORAGE_KEY = "reproductor-settings";
+
+export const DEFAULT_EQ: EqSettings = {
+  enabled: false,
+  bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  bassBoost: 0,
+  speed: 1.0,
+  pitchPreserve: true,
+  slowedReverb: false,
+  crossfadeSecs: 0,
+  replayGainEnabled: true,
+};
 
 interface PersistedSettings {
   snowEnabled: boolean;
@@ -8,6 +20,9 @@ interface PersistedSettings {
   visualizerEnabled: boolean;
   localRadioEnabled: boolean;
   dynamicColorEnabled: boolean;
+  theme: HelioTheme;
+  eq: EqSettings;
+  autoResumeBt: boolean;
 }
 
 interface SettingsCtx extends PersistedSettings {
@@ -20,6 +35,14 @@ interface SettingsCtx extends PersistedSettings {
   setShowDriveMode: (v: boolean) => void;
   showKaraoke: boolean;
   setShowKaraoke: (v: boolean) => void;
+  showEq: boolean;
+  setShowEq: (v: boolean) => void;
+  showHealth: boolean;
+  setShowHealth: (v: boolean) => void;
+  showWifiSync: boolean;
+  setShowWifiSync: (v: boolean) => void;
+  editMetadataTrackId: number | null;
+  setEditMetadataTrackId: (id: number | null) => void;
   infoTrackId: number | null;
   setInfoTrackId: (id: number | null) => void;
   bookletTrackId: number | null;
@@ -33,6 +56,9 @@ interface SettingsCtx extends PersistedSettings {
   setVisualizerEnabled: (v: boolean) => void;
   setLocalRadioEnabled: (v: boolean) => void;
   setDynamicColorEnabled: (v: boolean) => void;
+  setTheme: (theme: HelioTheme) => void;
+  updateEq: (patch: Partial<EqSettings>) => void;
+  setAutoResumeBt: (v: boolean) => void;
 }
 
 const Ctx = createContext<SettingsCtx | null>(null);
@@ -40,6 +66,8 @@ const Ctx = createContext<SettingsCtx | null>(null);
 function detectMobile(): boolean {
   return typeof window !== "undefined" ? window.matchMedia("(max-width: 720px)").matches : false;
 }
+
+const VALID_THEMES = new Set<HelioTheme>(["girasoles", "amoled", "ocre", "cristal"]);
 
 function loadSettings(): PersistedSettings {
   const mobile = detectMobile();
@@ -49,11 +77,23 @@ function loadSettings(): PersistedSettings {
     visualizerEnabled: !mobile,
     localRadioEnabled: true,
     dynamicColorEnabled: true,
+    theme: "girasoles",
+    eq: DEFAULT_EQ,
+    autoResumeBt: false,
   };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<PersistedSettings>;
+      const theme = parsed.theme && VALID_THEMES.has(parsed.theme) ? parsed.theme : defaults.theme;
+      const eq: EqSettings = {
+        ...DEFAULT_EQ,
+        ...(parsed.eq ?? {}),
+        bands:
+          Array.isArray(parsed.eq?.bands) && parsed.eq.bands.length === 10
+            ? parsed.eq.bands
+            : [...DEFAULT_EQ.bands],
+      };
       return {
         snowEnabled: typeof parsed.snowEnabled === "boolean" ? parsed.snowEnabled : defaults.snowEnabled,
         giftMode: typeof parsed.giftMode === "boolean" ? parsed.giftMode : defaults.giftMode,
@@ -69,6 +109,10 @@ function loadSettings(): PersistedSettings {
           typeof parsed.dynamicColorEnabled === "boolean"
             ? parsed.dynamicColorEnabled
             : defaults.dynamicColorEnabled,
+        theme,
+        eq,
+        autoResumeBt:
+          typeof parsed.autoResumeBt === "boolean" ? parsed.autoResumeBt : defaults.autoResumeBt,
       };
     }
   } catch {
@@ -83,6 +127,10 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   const [showSleepTimer, setShowSleepTimer] = useState(false);
   const [showDriveMode, setShowDriveMode] = useState(false);
   const [showKaraoke, setShowKaraoke] = useState(false);
+  const [showEq, setShowEq] = useState(false);
+  const [showHealth, setShowHealth] = useState(false);
+  const [showWifiSync, setShowWifiSync] = useState(false);
+  const [editMetadataTrackId, setEditMetadataTrackId] = useState<number | null>(null);
   const [infoTrackId, setInfoTrackId] = useState<number | null>(null);
   const [bookletTrackId, setBookletTrackId] = useState<number | null>(null);
   const [moodTrackId, setMoodTrackId] = useState<number | null>(null);
@@ -98,6 +146,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    document.documentElement.setAttribute("data-theme", settings.theme);
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
     } catch {
@@ -113,6 +162,11 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     setSettings((s) => ({ ...s, localRadioEnabled }));
   const setDynamicColorEnabled = (dynamicColorEnabled: boolean) =>
     setSettings((s) => ({ ...s, dynamicColorEnabled }));
+  const setTheme = (theme: HelioTheme) => setSettings((s) => ({ ...s, theme }));
+  const updateEq = (patch: Partial<EqSettings>) =>
+    setSettings((s) => ({ ...s, eq: { ...s.eq, ...patch } }));
+  const setAutoResumeBt = (autoResumeBt: boolean) =>
+    setSettings((s) => ({ ...s, autoResumeBt }));
 
   return (
     <Ctx.Provider
@@ -127,6 +181,14 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
         setShowDriveMode,
         showKaraoke,
         setShowKaraoke,
+        showEq,
+        setShowEq,
+        showHealth,
+        setShowHealth,
+        showWifiSync,
+        setShowWifiSync,
+        editMetadataTrackId,
+        setEditMetadataTrackId,
         infoTrackId,
         setInfoTrackId,
         bookletTrackId,
@@ -140,6 +202,9 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
         setVisualizerEnabled,
         setLocalRadioEnabled,
         setDynamicColorEnabled,
+        setTheme,
+        updateEq,
+        setAutoResumeBt,
       }}
     >
       {children}

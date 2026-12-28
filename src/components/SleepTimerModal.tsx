@@ -28,7 +28,7 @@ export default function SleepTimerModal() {
   const remaining =
     sleepTimer.mode === "timed" && sleepTimer.endsAt ? Math.max(0, sleepTimer.endsAt - now) : 0;
 
-  const pick = (mode: "off" | "timed" | "end_of_track", minutes?: number) => {
+  const pick = (mode: "off" | "timed" | "end_of_track" | "end_of_album", minutes?: number) => {
     setSleepTimer(mode, minutes);
     setShowSleepTimer(false);
   };
@@ -46,10 +46,13 @@ export default function SleepTimerModal() {
         </div>
 
         {sleepTimer.mode === "timed" && remaining > 0 && (
-          <p className="sleep-active-info">Se pausará en {formatCountdown(remaining)}</p>
+          <p className="sleep-active-info">Se pausará en {formatCountdown(remaining)} (fade-out los últimos 20s)</p>
         )}
         {sleepTimer.mode === "end_of_track" && (
           <p className="sleep-active-info">Se pausará al terminar esta canción.</p>
+        )}
+        {sleepTimer.mode === "end_of_album" && (
+          <p className="sleep-active-info">Se pausará al terminar este álbum.</p>
         )}
 
         <div className="sleep-options">
@@ -65,12 +68,18 @@ export default function SleepTimerModal() {
           <button className={sleepTimer.mode === "end_of_track" ? "active" : ""} onClick={() => pick("end_of_track")}>
             Al terminar esta canción
           </button>
+          <button className={sleepTimer.mode === "end_of_album" ? "active" : ""} onClick={() => pick("end_of_album")}>
+            Al terminar este álbum
+          </button>
           {sleepTimer.mode !== "off" && (
             <button className="sleep-off" onClick={() => pick("off")}>
               Desactivar temporizador
             </button>
           )}
         </div>
+        <p className="lyrics-hint" style={{ marginTop: 10, textAlign: "center" }}>
+          En modo temporizador el volumen baja suavemente durante los últimos 20 segundos.
+        </p>
       </div>
     </div>,
     document.body

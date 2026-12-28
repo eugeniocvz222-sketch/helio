@@ -1,23 +1,36 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { api } from "../api";
+import { api, isAndroid } from "../api";
 import { useLibrary } from "../context/LibraryContext";
 import { useSettings } from "../context/SettingsContext";
 import { useUpdate } from "../context/UpdateContext";
+import type { HelioTheme } from "../types";
 import {
   IconDownload,
   IconFolderOpen,
   IconLock,
+  IconPlus,
   IconRadio,
   IconRefresh,
   IconSettings,
+  IconShield,
+  IconSliders,
   IconSnowflake,
   IconSparkles,
+  IconTrash,
   IconUnlock,
   IconUpload,
+  IconWifi,
   IconX,
 } from "../Icons";
 import Modal from "./Modal";
+
+const HELIO_THEMES: Array<{ id: HelioTheme; label: string; desc: string; swatch: string }> = [
+  { id: "girasoles", label: "Girasoles", desc: "Clásico ocre", swatch: "linear-gradient(135deg, #d4a64a, #474741 65%, #1d1c19)" },
+  { id: "amoled", label: "AMOLED", desc: "Negro puro", swatch: "linear-gradient(135deg, #e2b857, #0b0b0b 60%, #000000)" },
+  { id: "ocre", label: "Ocre Vintage", desc: "Cálido sepia", swatch: "linear-gradient(135deg, #d98d4b, #473222 60%, #1c130d)" },
+  { id: "cristal", label: "Cristal 3D", desc: "Blur táctil", swatch: "linear-gradient(135deg, #e2a26d, #6aa7ad 55%, #141418)" },
+];
 
 export default function SettingsModal() {
   const {
@@ -33,6 +46,13 @@ export default function SettingsModal() {
     setVisualizerEnabled,
     localRadioEnabled,
     setLocalRadioEnabled,
+    theme,
+    setTheme,
+    autoResumeBt,
+    setAutoResumeBt,
+    setShowEq,
+    setShowHealth,
+    setShowWifiSync,
   } = useSettings();
   const {
     library,
@@ -47,6 +67,9 @@ export default function SettingsModal() {
   const update = useUpdate();
 
   const [suggested, setSuggested] = useState<string[]>([]);
+  const [excluded, setExcluded] = useState<string[]>([]);
+  const [newExcluded, setNewExcluded] = useState("");
+  const [closeToTray, setCloseToTrayState] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [backupText, setBackupText] = useState("");
   const [showPaste, setShowPaste] = useState(false);
@@ -57,12 +80,37 @@ export default function SettingsModal() {
     if (!showSettings) return;
     setStatusMsg(null);
     void api.listSuggestedFolders().then(setSuggested).catch(() => setSuggested([]));
+    void api.getExcludedFolders().then(setExcluded).catch(() => setExcluded([]));
+    if (!isAndroid()) {
+      void api.getCloseToTray().then(setCloseToTrayState).catch(() => {});
+    }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setShowSettings(false);
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [showSettings]);
+
+  const addExcludedFolder = async () => {
+    const clean = newExcluded.trim();
+    if (!clean || excluded.includes(clean)) return;
+    const next = [...excluded, clean];
+    setExcluded(next);
+    setNewExcluded("");
+    await api.setExcludedFolders(next).catch(() => {});
+  };
+
+  const removeExcludedFolder = async (folder: string) => {
+    const next = excluded.filter((f) => f !== folder);
+    setExcluded(next);
+    await api.setExcludedFolders(next).catch(() => {});
+  };
+
+  const toggleCloseToTray = async () => {
+    const next = !closeToTray;
+    setCloseToTrayState(next);
+    await api.setCloseToTray(next).catch(() => {});
+  };
 
   if (!showSettings) return null;
 
@@ -146,6 +194,38 @@ export default function SettingsModal() {
         </div>
 
         <div className="settings-section">
+          <div className="settings-label">Tema visual</div>
+          <div className="helio-theme-grid">
+            {HELIO_THEMES.map((t) => (
+              <button
+                key={t.id}
+                className={`helio-theme-card${theme === t.id ? " active" : ""}`}
+                onClick={() => setTheme(t.id)}
+              >
+                <span className="helio-theme-swatch" style={{ background: t.swatch }} />
+                <strong>{t.label}</strong>
+                <small>{t.desc}</small>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="settings-section">
+          <div className="settings-label">Herramientas</div>
+          <div className="settings-btn-row">
+            <button className="settings-btn" onClick={() => { setShowSettings(false); setShowEq(true); }}>
+              <IconSliders /> <span>Ecualizador</span>
+            </button>
+            <button className="settings-btn" onClick={() => { setShowSettings(false); setShowHealth(true); }}>
+              <IconShield /> <span>Salud</span>
+            </button>
+            <button className="settings-btn" onClick={() => { setShowSettings(false); setShowWifiSync(true); }}>
+              <IconWifi /> <span>Wi-Fi Sync</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="settings-section">
           <button className="settings-toggle" onClick={() => setSnowEnabled(!snowEnabled)} aria-pressed={snowEnabled}>
             <span className="settings-toggle-info">
               <IconSnowflake />
@@ -200,6 +280,59 @@ export default function SettingsModal() {
             </span>
             <span className={`toggle-pill${localRadioEnabled ? " on" : ""}`} aria-hidden="true" />
           </button>
+
+          {isAndroid() ? (
+            <button className="settings-toggle" onClick={() => setAutoResumeBt(!autoResumeBt)} aria-pressed={autoResumeBt}>
+              <span className="settings-toggle-info">
+                <IconSparkles />
+                <span>
+                  <strong>Reanudar con Bluetooth</strong>
+                  <small>Continúa la música al conectar tus audífonos</small>
+                </span>
+              </span>
+              <span className={`toggle-pill${autoResumeBt ? " on" : ""}`} aria-hidden="true" />
+            </button>
+          ) : (
+            <button className="settings-toggle" onClick={() => void toggleCloseToTray()} aria-pressed={closeToTray}>
+              <span className="settings-toggle-info">
+                <IconSettings />
+                <span>
+                  <strong>Minimizar a la bandeja (System Tray)</strong>
+                  <small>Al cerrar con X sigue sonando junto al reloj</small>
+                </span>
+              </span>
+              <span className={`toggle-pill${closeToTray ? " on" : ""}`} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+
+        <div className="settings-section">
+          <div className="settings-label">Carpetas excluidas al escanear</div>
+          <div className="excluded-add-row">
+            <input
+              value={newExcluded}
+              onChange={(e) => setNewExcluded(e.target.value)}
+              placeholder="Ej: WhatsApp Audio, Grabaciones…"
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void addExcludedFolder();
+              }}
+            />
+            <button className="settings-btn" onClick={() => void addExcludedFolder()}>
+              <IconPlus width={14} height={14} /> Añadir
+            </button>
+          </div>
+          {excluded.length > 0 && (
+            <div className="excluded-list">
+              {excluded.map((f) => (
+                <span key={f} className="excluded-chip">
+                  <span>{f}</span>
+                  <button onClick={() => void removeExcludedFolder(f)} aria-label={`Quitar ${f}`}>
+                    <IconTrash width={12} height={12} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="settings-section">

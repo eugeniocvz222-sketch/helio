@@ -436,3 +436,61 @@ export const IconClock = (p: SVGProps<SVGSVGElement>) => (
     <polyline points="12,6 12,12 16,14" />
   </svg>
 );
+
+
+export const IconCheck = (p: SVGProps<SVGSVGElement>) => (
+  <svg {...base(p)}>
+    <polyline points="20,6 9,17 4,12" />
+  </svg>
+);
+
+export const IconSliders = (p: SVGProps<SVGSVGElement>) => (
+  <svg {...base(p)}>
+    <line x1="4" y1="21" x2="4" y2="14" />
+    <line x1="4" y1="10" x2="4" y2="3" />
+    <line x1="12" y1="21" x2="12" y2="12" />
+    <line x1="12" y1="8" x2="12" y2="3" />
+    <line x1="20" y1="21" x2="20" y2="16" />
+    <line x1="20" y1="12" x2="20" y2="3" />
+    <line x1="1" y1="14" x2="7" y2="14" />
+    <line x1="9" y1="8" x2="15" y2="8" />
+    <line x1="17" y1="16" x2="23" y2="16" />
+  </svg>
+);
+
+export const IconWifi = (p: SVGProps<SVGSVGElement>) => (
+  <svg {...base(p)}>
+    <path d="M5 12.55a11 11 0 0114.08 0" />
+    <path d="M1.42 9a16 16 0 0121.16 0" />
+    <path d="M8.53 16.11a6 6 0 016.95 0" />
+    <circle cx="12" cy="20" r="1" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+export const IconChart = (p: SVGProps<SVGSVGElement>) => (
+  <svg {...base(p)}>
+    <line x1="4" y1="20" x2="20" y2="20" />
+    <rect x="6" y="11" width="3" height="9" rx="1" fill="currentColor" stroke="none" />
+    <rect x="11" y="5" width="3" height="15" rx="1" fill="currentColor" stroke="none" />
+    <rect x="16" y="9" width="3" height="11" rx="1" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+export const IconShield = (p: SVGProps<SVGSVGElement>) => (
+  <svg {...base(p)}>
+    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+    <polyline points="9,12 11,14 15,10" />
+  </svg>
+);
+
+export const IconBookmark = (p: SVGProps<SVGSVGElement>) => (
+  <svg {...base(p)}>
+    <path d="M19 21l-7-5-7 5V5a2 2 0 012-2h10a2 2 0 012 2z" />
+  </svg>
+);
+
+export const IconFlame = (p: SVGProps<SVGSVGElement>) => (
+  <svg {...base(p)}>
+    <path d="M12 2c1 4-2 6-2 10a4 4 0 008 0c0-2.5-1.5-4.5-2-6 3 2 5 5.5 5 9a9 9 0 11-18 0c0-4 3-7 5-9 0 2 1 3 2 3 0-3 1-5 2-7z" />
+  </svg>
+);

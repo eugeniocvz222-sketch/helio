@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, isAndroid } from "../api";
+import { nativeAndroid } from "../nativeAndroid";
 import { useLibrary } from "../context/LibraryContext";
 import { useSettings } from "../context/SettingsContext";
 import type { AmbientColor, Track } from "../types";
@@ -316,6 +317,18 @@ function LyricsCardEditor({ track }: { track: Track }) {
   const exportCard = async (share: boolean) => {
     if (!canvasRef.current) return;
     setStatus(null);
+    const safeName = `${track.artist} - ${track.title}`.replace(/[\\/:*?"<>|]/g, "_") + ".png";
+    if (isAndroid()) {
+      try {
+        const dataUrl = canvasRef.current.toDataURL("image/png");
+        const res = await nativeAndroid.saveOrShareImage(dataUrl, safeName, share);
+        setStatus(share ? "Abriendo menú para compartir…" : `Guardada en Pictures/Helio (${res.path})`);
+        return;
+      } catch (e) {
+        setStatus(e instanceof Error ? e.message : "No se pudo guardar en Android.");
+        return;
+      }
+    }
     try {
       const file = await toPngFile(canvasRef.current, track);
       if (!share || !navigator.canShare?.({ files: [file] })) {
@@ -325,7 +338,6 @@ function LyricsCardEditor({ track }: { track: Track }) {
       try {
         await navigator.share({ files: [file], title: track.title });
       } catch (e) {
-        // Cancelar no es un error; cualquier otro fallo cae a la descarga.
         if (!(e instanceof DOMException && e.name === "AbortError")) save(file);
       }
     } catch {

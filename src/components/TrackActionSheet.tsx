@@ -5,6 +5,7 @@ import { useLibrary } from "../context/LibraryContext";
 import { usePlayer } from "../context/PlayerContext";
 import { useSettings } from "../context/SettingsContext";
 import {
+  IconEdit,
   IconHeart,
   IconImage,
   IconInfo,
@@ -26,7 +27,7 @@ interface Props {
 export default function TrackActionSheet({ track, onClose, onEditDedication, onAddToPlaylist }: Props) {
   const { setFavorite } = useLibrary();
   const { playNext, addToQueue } = usePlayer();
-  const { giftMode, setInfoTrackId, setMoodTrackId, setBookletTrackId } = useSettings();
+  const { giftMode, setInfoTrackId, setMoodTrackId, setBookletTrackId, setEditMetadataTrackId } = useSettings();
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -113,6 +114,15 @@ export default function TrackActionSheet({ track, onClose, onEditDedication, onA
             }}
           >
             <IconImage /> <span>Librillo del disco</span>
+          </button>
+          <button
+            className="sheet-item"
+            onClick={() => {
+              onClose();
+              setEditMetadataTrackId(track.id);
+            }}
+          >
+            <IconEdit /> <span>Editar metadatos / portada</span>
           </button>
           {!giftMode && (
             <button

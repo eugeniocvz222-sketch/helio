@@ -1,3 +1,4 @@
+use crate::db::now_millis;
 use crate::models::{ExistingTrack, ScanResult, ScannedTrack};
 use lofty::picture::PictureType;
 use lofty::prelude::*;
@@ -12,6 +13,9 @@ use walkdir::WalkDir;
 
 pub const AUDIO_EXTS: &[&str] = &["mp3", "m4a", "aac", "flac", "wav", "ogg", "opus"];
 
+pub const UNKNOWN_ARTIST: &str = "Artista desconocido";
+pub const UNKNOWN_ALBUM: &str = "Disco desconocido";
+
 pub fn is_audio_path(path: &Path) -> bool {
     path.extension()
         .and_then(|x| x.to_str())
@@ -20,12 +24,39 @@ pub fn is_audio_path(path: &Path) -> bool {
 
 #[cfg(test)]
 pub fn scan(root: &Path, old: &[ExistingTrack]) -> Result<ScanResult, String> {
-    scan_with_progress(root, old, |_, _| {})
+    scan_with_progress(root, old, &[], |_, _| {})
+}
+
+/// Barras `/`, minúsculas, sin prefijo `\\?\` ni barras en los extremos.
+fn normalize_folder(path: &str) -> String {
+    let path = path.trim();
+    path.strip_prefix(r"\\?\")
+        .unwrap_or(path)
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_lowercase()
+}
+
+/// `excluded` ya normalizado: coincide por ruta relativa, nombre de carpeta o ruta absoluta.
+fn is_excluded_dir(root: &Path, dir: &Path, excluded: &[String]) -> bool {
+    if excluded.is_empty() {
+        return false;
+    }
+    let candidates = [
+        dir.strip_prefix(root).ok().map(|p| p.to_string_lossy()),
+        dir.file_name().map(|n| n.to_string_lossy()),
+        Some(dir.to_string_lossy()),
+    ];
+    candidates
+        .iter()
+        .flatten()
+        .any(|c| excluded.contains(&normalize_folder(c)))
 }
 
 pub fn scan_with_progress<F: FnMut(usize, usize)>(
     root: &Path,
     old: &[ExistingTrack],
+    excluded_folders: &[String],
     mut on_progress: F,
 ) -> Result<ScanResult, String> {
     if !root.is_dir() {
@@ -38,6 +69,11 @@ pub fn scan_with_progress<F: FnMut(usize, usize)>(
     let cover_dir = root.join(".reproductor").join("covers");
     std::fs::create_dir_all(&cover_dir)
         .map_err(|e| format!("No se pudo preparar la carpeta de portadas: {e}"))?;
+    let excluded: Vec<String> = excluded_folders
+        .iter()
+        .map(|f| normalize_folder(f))
+        .filter(|f| !f.is_empty())
+        .collect();
     let mut paths: Vec<PathBuf> = Vec::new();
     for entry in WalkDir::new(&root)
         .follow_links(false)
@@ -47,7 +83,10 @@ pub fn scan_with_progress<F: FnMut(usize, usize)>(
                 return true;
             }
             let n = e.file_name().to_string_lossy();
-            !(n.eq_ignore_ascii_case(".reproductor") || e.file_type().is_symlink())
+            if n.eq_ignore_ascii_case(".reproductor") || e.file_type().is_symlink() {
+                return false;
+            }
+            !(e.file_type().is_dir() && is_excluded_dir(&root, e.path(), &excluded))
         })
     {
         let entry = match entry {
@@ -77,39 +116,15 @@ pub fn scan_with_progress<F: FnMut(usize, usize)>(
         let path = path_buf.as_path();
         let current = idx + 1;
         let emit = current == 1 || current % 5 == 0 || current == total;
-        let md = match std::fs::metadata(path) {
-            Ok(x) => x,
-            Err(_) => {
-                if emit {
-                    on_progress(current, total);
-                }
-                continue;
+        let (Some((size, modified_ns)), Some(rel)) = (file_stamp(path), relative_path(&root, path))
+        else {
+            if emit {
+                on_progress(current, total);
             }
+            continue;
         };
-        let size = md.len();
-        let modified_ns = md
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
-            .unwrap_or(0);
-        let rel = match path.strip_prefix(&root) {
-            Ok(p) => p
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/"),
-            Err(_) => {
-                if emit {
-                    on_progress(current, total);
-                }
-                continue;
-            }
-        };
-        let previous = old_map
-            .get(rel.as_str())
-            .copied()
-            .filter(|x| x.size == size && x.modified_ns == modified_ns);
+        let known = old_map.get(rel.as_str()).copied();
+        let previous = known.filter(|x| x.size == size && x.modified_ns == modified_ns);
         let cover_ok =
             |name: &Option<String>| name.as_ref().is_some_and(|n| cover_dir.join(n).is_file());
         let mut item = match previous {
@@ -130,28 +145,83 @@ pub fn scan_with_progress<F: FnMut(usize, usize)>(
                 sample_rate_hz: x.sample_rate_hz,
                 bit_depth: x.bit_depth,
                 channels: x.channels,
+                replay_gain_db: x.replay_gain_db,
+                added_at: x.added_at,
             },
             None => fallback(path, &rel, size, modified_ns),
         };
-        // `format` vacío = fila de una versión anterior: se relee para completar la ficha técnica.
-        if previous.is_none() || !cover_ok(&item.cover_relative) || item.format.is_none() {
-            let picture = read_tags(path, &mut item);
-            if item.format.is_none() {
-                item.format = format_from_ext(path);
-            }
-            item.cover_relative = picture
-                .and_then(|b| save_cover(&cover_dir, &b))
-                .or_else(|| {
-                    local_cover(path.parent().unwrap_or(&root))
-                        .and_then(|c| read_cover_file(&cover_dir, &c))
-                });
+        // `format` vacío o `added_at` en 0 = fila de una versión anterior: se relee para
+        // completar la ficha técnica y el ReplayGain.
+        if previous.is_none()
+            || !cover_ok(&item.cover_relative)
+            || item.format.is_none()
+            || item.added_at <= 0
+        {
+            fill_from_file(&root, path, &cover_dir, &mut item);
         }
+        // Editar un archivo no lo convierte en "recién añadido".
+        item.added_at = known
+            .map(|x| x.added_at)
+            .filter(|t| *t > 0)
+            .unwrap_or_else(|| added_at_from(modified_ns));
         found.push(item);
         if emit {
             on_progress(current, total);
         }
     }
     Ok(ScanResult { tracks: found })
+}
+
+/// Tamaño y fecha de modificación (ns) de un archivo.
+fn file_stamp(path: &Path) -> Option<(u64, i64)> {
+    let md = std::fs::metadata(path).ok()?;
+    let modified_ns = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0);
+    Some((md.len(), modified_ns))
+}
+
+pub fn relative_path(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    Some(
+        rel.components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
+
+fn added_at_from(modified_ns: i64) -> i64 {
+    match modified_ns / 1_000_000 {
+        ms if ms > 0 => ms,
+        _ => now_millis(),
+    }
+}
+
+fn fill_from_file(root: &Path, path: &Path, cover_dir: &Path, item: &mut ScannedTrack) {
+    let picture = read_tags(path, item);
+    if item.format.is_none() {
+        item.format = format_from_ext(path);
+    }
+    item.cover_relative = picture
+        .and_then(|b| save_cover(cover_dir, &b))
+        .or_else(|| {
+            local_cover(path.parent().unwrap_or(root)).and_then(|c| read_cover_file(cover_dir, &c))
+        });
+}
+
+/// Lee un solo archivo de la biblioteca, igual que lo haría un escaneo completo.
+pub fn scan_file(root: &Path, path: &Path) -> Result<ScannedTrack, String> {
+    let (size, modified_ns) =
+        file_stamp(path).ok_or("No se pudo leer el archivo de la canción.")?;
+    let rel = relative_path(root, path).ok_or("El archivo no está dentro de la biblioteca.")?;
+    let mut item = fallback(path, &rel, size, modified_ns);
+    let cover_dir = root.join(".reproductor").join("covers");
+    fill_from_file(root, path, &cover_dir, &mut item);
+    Ok(item)
 }
 
 fn fallback(path: &Path, rel: &str, size: u64, modified_ns: i64) -> ScannedTrack {
@@ -165,8 +235,8 @@ fn fallback(path: &Path, rel: &str, size: u64, modified_ns: i64) -> ScannedTrack
         size,
         modified_ns,
         title,
-        artist: "Artista desconocido".into(),
-        album: "Disco desconocido".into(),
+        artist: UNKNOWN_ARTIST.into(),
+        album: UNKNOWN_ALBUM.into(),
         track_number: None,
         disc_number: None,
         year: None,
@@ -177,6 +247,8 @@ fn fallback(path: &Path, rel: &str, size: u64, modified_ns: i64) -> ScannedTrack
         sample_rate_hz: None,
         bit_depth: None,
         channels: None,
+        replay_gain_db: None,
+        added_at: added_at_from(modified_ns),
     }
 }
 
@@ -207,6 +279,13 @@ fn read_tags(path: &Path, track: &mut ScannedTrack) -> Option<Vec<u8>> {
     track.sample_rate_hz = props.sample_rate();
     track.bit_depth = props.bit_depth().map(u32::from);
     track.channels = props.channels().map(u32::from);
+    let gain = |key: ItemKey| {
+        file.tags()
+            .iter()
+            .find_map(|t| t.get_string(key).and_then(parse_gain_db))
+    };
+    track.replay_gain_db =
+        gain(ItemKey::ReplayGainTrackGain).or_else(|| gain(ItemKey::ReplayGainAlbumGain));
     let tag = file.primary_tag().or_else(|| file.first_tag())?;
     let text = |key: ItemKey| tag.get_string(key).map(str::trim).filter(|s| !s.is_empty());
     let artists: Vec<&str> = tag
@@ -251,7 +330,18 @@ fn read_tags(path: &Path, track: &mut ScannedTrack) -> Option<Vec<u8>> {
         .map(|p| p.data().to_vec())
 }
 
-fn is_various(a: &str) -> bool {
+/// Interpreta valores como `"-4.52 dB"` o `"+1.2 db"`.
+fn parse_gain_db(text: &str) -> Option<f32> {
+    let lower = text.trim().to_ascii_lowercase();
+    let number = lower.strip_suffix("db").unwrap_or(&lower).trim();
+    number
+        .replace(',', ".")
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+}
+
+pub fn is_various(a: &str) -> bool {
     ["various artists", "various", "varios artistas", "varios"]
         .iter()
         .any(|v| a.eq_ignore_ascii_case(v))
@@ -772,7 +862,7 @@ mod tests {
             wav(&d.path().join(format!("{i}.wav")), 1);
         }
         let mut events = Vec::new();
-        let r = scan_with_progress(d.path(), &[], |cur, tot| events.push((cur, tot))).unwrap();
+        let r = scan_with_progress(d.path(), &[], &[], |cur, tot| events.push((cur, tot))).unwrap();
         assert_eq!(r.tracks.len(), 7);
         assert_eq!(events.first().copied(), Some((0, 7)));
         assert_eq!(events.last().copied(), Some((7, 7)));
@@ -1043,5 +1133,205 @@ mod tests {
         // Un rescan sin cambios conserva la caché.
         rescan(d.path(), &mut c);
         assert!(db::get_waveform_cache(&c, id).unwrap().is_some());
+    }
+
+    #[test]
+    fn parses_replay_gain_values() {
+        assert_eq!(parse_gain_db("-4.52 dB"), Some(-4.52));
+        assert_eq!(parse_gain_db("+1.2 db"), Some(1.2));
+        assert_eq!(parse_gain_db(" -7,5DB "), Some(-7.5));
+        assert_eq!(parse_gain_db("3"), Some(3.0));
+        for bad in ["", "dB", "fuerte", "nan dB", "inf"] {
+            assert_eq!(parse_gain_db(bad), None, "{bad}");
+        }
+    }
+
+    fn with_gain(path: &Path, items: &[(ItemKey, &str)]) {
+        wav(path, 1);
+        let mut t = Tag::new(TagType::Id3v2);
+        t.set_title("x".into());
+        for (k, v) in items {
+            assert!(t.insert_text(*k, (*v).into()));
+        }
+        t.save_to_path(path, WriteOptions::default()).unwrap();
+    }
+
+    #[test]
+    fn replay_gain_prefers_track_and_refreshes_old_rows() {
+        let d = tempfile::tempdir().unwrap();
+        with_gain(
+            &d.path().join("a.wav"),
+            &[
+                (ItemKey::ReplayGainAlbumGain, "-9.00 dB"),
+                (ItemKey::ReplayGainTrackGain, "-4.52 dB"),
+            ],
+        );
+        with_gain(&d.path().join("b.wav"), &[(ItemKey::ReplayGainAlbumGain, "+1.2 db")]);
+        wav(&d.path().join("c.wav"), 1);
+        std::fs::write(d.path().join("cover.jpg"), b"img").unwrap();
+        let mut c = db::open(d.path()).unwrap();
+        rescan(d.path(), &mut c);
+        let gains = |c: &Connection| -> Vec<Option<f32>> {
+            let mut t = db::existing(c).unwrap();
+            t.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+            t.iter().map(|t| t.replay_gain_db).collect()
+        };
+        let expected = vec![Some(-4.52), Some(1.2), None];
+        assert_eq!(gains(&c), expected);
+        // Fila migrada desde la v0.2: sin ganancia ni fecha, se completa sin tocar el archivo.
+        c.execute("UPDATE tracks SET replay_gain_db=NULL, added_at=0", []).unwrap();
+        rescan(d.path(), &mut c);
+        assert_eq!(gains(&c), expected);
+        assert!(db::library(&c, d.path()).unwrap().iter().all(|t| t.added_at > 0));
+    }
+
+    #[test]
+    fn added_at_survives_file_changes() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.wav");
+        wav(&p, 1);
+        let mut c = db::open(d.path()).unwrap();
+        rescan(d.path(), &mut c);
+        let (_, ns) = file_stamp(&p).unwrap();
+        assert_eq!(db::library(&c, d.path()).unwrap()[0].added_at, ns / 1_000_000);
+        c.execute("UPDATE tracks SET added_at=1234", []).unwrap();
+        wav(&p, 3);
+        rescan(d.path(), &mut c);
+        let t = &db::library(&c, d.path()).unwrap()[0];
+        assert_eq!((t.added_at, t.duration_secs), (1234, 3));
+    }
+
+    #[test]
+    fn excluded_folders_are_skipped() {
+        let d = tempfile::tempdir().unwrap();
+        for sub in ["Rock/Vivo", "Pop/Vivo", "Podcasts", "Rock2"] {
+            std::fs::create_dir_all(d.path().join(sub)).unwrap();
+            wav(&d.path().join(sub).join("a.wav"), 1);
+        }
+        let found = |ex: &[&str]| -> Vec<String> {
+            let mut v: Vec<String> = scan_with_progress(d.path(), &[], &s(ex), |_, _| {})
+                .unwrap()
+                .tracks
+                .into_iter()
+                .map(|t| t.relative_path)
+                .collect();
+            v.sort();
+            v
+        };
+        let all = ["Podcasts/a.wav", "Pop/Vivo/a.wav", "Rock/Vivo/a.wav", "Rock2/a.wav"];
+        assert_eq!(found(&["", " / "]), all);
+        // Ruta relativa con barras y mayúsculas distintas.
+        assert_eq!(found(&[r"rock\vivo\"]), [all[0], all[1], all[3]]);
+        // Nombre de carpeta en cualquier nivel; "Rock" no arrastra a "Rock2".
+        assert_eq!(found(&["VIVO"]), [all[0], all[3]]);
+        assert_eq!(found(&["rock"]), [all[0], all[1], all[3]]);
+        let root = std::fs::canonicalize(d.path()).unwrap();
+        let abs = root.join("Podcasts").to_string_lossy().into_owned();
+        assert_eq!(found(&[&abs]), all[1..]);
+        assert_eq!(found(&[abs.trim_start_matches(r"\\?\")]), all[1..]);
+    }
+
+    #[test]
+    fn bookmarks_are_ordered_clamped_and_backed_up() {
+        let d = tempfile::tempdir().unwrap();
+        wav(&d.path().join("a.wav"), 1);
+        let mut c = db::open(d.path()).unwrap();
+        rescan(d.path(), &mut c);
+        let id = db::library(&c, d.path()).unwrap()[0].id;
+        db::add_track_bookmark(&c, id, 30.5, " Coro ").unwrap();
+        let first = db::add_track_bookmark(&c, id, -3.0, "  ").unwrap();
+        assert_eq!((first.time_secs, first.label.as_str()), (0.0, "Marcador"));
+        assert!(db::add_track_bookmark(&c, 999, 1.0, "x").is_err());
+        let labels = |c: &Connection| -> Vec<String> {
+            db::get_track_bookmarks(c, id).unwrap().into_iter().map(|b| b.label).collect()
+        };
+        assert_eq!(labels(&c), ["Marcador", "Coro"]);
+
+        let json = serde_json::to_string(&db::export_backup(&c).unwrap()).unwrap();
+        let data: crate::models::BackupData = serde_json::from_str(&json).unwrap();
+        db::import_backup(&mut c, &data).unwrap();
+        assert_eq!(labels(&c).len(), 2, "reimportar no duplica");
+        db::delete_track_bookmark(&c, first.id).unwrap();
+        assert!(db::delete_track_bookmark(&c, first.id).is_err());
+        db::import_backup(&mut c, &data).unwrap();
+        assert_eq!(labels(&c), ["Marcador", "Coro"]);
+    }
+
+    #[test]
+    fn wrapped_stats_count_plays_streak_and_ignore_future_days() {
+        let d = tempfile::tempdir().unwrap();
+        let p = |n: &str| d.path().join(n);
+        tagged(&p("1.wav"), "Uno", &["A"], "A", "X", "2001", 1);
+        tagged(&p("2.wav"), "Dos", &["A"], "A", "X", "2001", 2);
+        tagged(&p("3.wav"), "Tres", &["B"], "B", "Y", "2002", 1);
+        std::fs::write(p("cover.jpg"), b"img").unwrap();
+        let mut c = db::open(d.path()).unwrap();
+        let empty = db::get_wrapped_stats(&c, d.path()).unwrap();
+        assert_eq!((empty.total_plays, empty.total_secs, empty.streak_days), (0, 0, 0));
+        rescan(d.path(), &mut c);
+        let t = db::library(&c, d.path()).unwrap();
+        let (a1, a2, b1) = (t[0].id, t[1].id, t[2].id);
+        for (id, secs) in [(a1, 100), (a1, 50), (b1, 300), (a2, -5)] {
+            db::record_play(&c, id, secs).unwrap();
+        }
+        assert!(db::record_play(&c, 999, 1).is_err());
+        let w = db::get_wrapped_stats(&c, d.path()).unwrap();
+        assert_eq!((w.total_plays, w.total_secs, w.unique_tracks, w.streak_days), (4, 450, 3, 1));
+        assert_eq!((w.top_tracks[0].track_id, w.top_tracks[0].plays), (a1, 2));
+        assert!(Path::new(w.top_tracks[0].cover_path.as_ref().unwrap()).is_file());
+        assert_eq!((w.top_artists[0].artist.as_str(), w.top_artists[0].plays), ("A", 3));
+        assert_eq!((w.top_albums[0].album.as_str(), w.top_albums[0].total_secs), ("X", 150));
+        assert_eq!(w.played_track_ids.len(), 3);
+        assert_eq!(w.daily_heatmap.len(), 1);
+
+        // Días -1, -2 y -4 (hueco en -3), uno futuro y uno fuera del último año.
+        let day = 86_400_000i64;
+        for offset in [-1, -2, -4, 3, -400] {
+            c.execute(
+                "INSERT INTO play_history(track_id,title,artist,album,secs,played_at) VALUES(?1,'t','a','b',10,?2)",
+                rusqlite::params![a1, now_millis() + offset * day],
+            )
+            .unwrap();
+        }
+        let w = db::get_wrapped_stats(&c, d.path()).unwrap();
+        assert_eq!(w.streak_days, 3);
+        assert_eq!(w.daily_heatmap.len(), 4);
+        // Sin reproducciones hoy la racha sigue viva desde ayer.
+        c.execute("DELETE FROM play_history WHERE played_at>?1", [now_millis() - day / 2]).unwrap();
+        c.execute(
+            "INSERT INTO play_history(track_id,title,artist,album,secs,played_at) VALUES(?1,'t','a','b',10,?2)",
+            rusqlite::params![a1, now_millis() - day],
+        )
+        .unwrap();
+        assert_eq!(db::get_wrapped_stats(&c, d.path()).unwrap().streak_days, 2);
+    }
+
+    #[test]
+    fn library_health_reports_problems() {
+        let d = tempfile::tempdir().unwrap();
+        for sub in ["x", "y", "z"] {
+            std::fs::create_dir(d.path().join(sub)).unwrap();
+        }
+        let p = |n: &str| d.path().join(n);
+        tagged(&p("x/1.wav"), "Don't  Stop!", &["A"], "A", "X", "2001", 1);
+        tagged(&p("y/1.wav"), "dont stop", &["a"], "a", "Y", "2001", 1);
+        tagged(&p("y/2.wav"), "Otra", &["a"], "a", "Y", "2001", 2);
+        std::fs::write(p("x/cover.jpg"), b"img").unwrap();
+        wav(&p("z/suelta.wav"), 1);
+        std::fs::write(p("z/rota.mp3"), b"broken").unwrap();
+        let mut c = db::open(d.path()).unwrap();
+        rescan(d.path(), &mut c);
+        let h = db::scan_library_health(&c).unwrap();
+        assert_eq!((h.total_count, h.lossless_count), (5, 4));
+        assert_eq!(h.duplicate_groups.len(), 1);
+        assert_eq!(h.duplicate_groups[0].key, "dont stop|a");
+        assert_eq!(h.duplicate_groups[0].track_ids.len(), 2);
+        assert_eq!(h.missing_metadata_track_ids.len(), 2);
+        let albums: Vec<_> = h
+            .missing_cover_albums
+            .iter()
+            .map(|a| (a.album.as_str(), a.track_count))
+            .collect();
+        assert_eq!(albums, [("Y", 2), ("Disco desconocido", 2)]);
     }
 }
