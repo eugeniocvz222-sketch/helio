@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { Component, useEffect, useMemo, useState, type ReactNode } from "react";
 import { api, isAndroid } from "./api";
 import { nativeAndroid } from "./nativeAndroid";
 import { LibraryProvider, useLibrary } from "./context/LibraryContext";
@@ -344,6 +344,7 @@ function AppContent() {
               const t = getTrack(id);
               if (t) playTrack(t);
             }}
+            onClose={() => navigate("home")}
           />
         );
       case "playlist":
@@ -438,13 +439,59 @@ function AppContent() {
   );
 }
 
+interface ErrorBoundaryState {
+  hasError: boolean;
+  message: string;
+}
+
+class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { hasError: false, message: "" };
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { hasError: true, message: error.message || "Error inesperado en la interfaz." };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          style={{
+            minHeight: "100vh",
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 14,
+            padding: 24,
+            background: "var(--bg-deep, #1c1b18)",
+            color: "var(--text-primary, #f5efe2)",
+            textAlign: "center",
+          }}
+        >
+          <h2 style={{ margin: 0 }}>Algo salió mal en Helio</h2>
+          <p style={{ margin: 0, opacity: 0.78, maxWidth: 420 }}>{this.state.message}</p>
+          <button
+            className="btn-primary"
+            onClick={() => this.setState({ hasError: false, message: "" })}
+          >
+            Recargar vista
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
   return (
     <SettingsProvider>
       <UpdateProvider>
         <LibraryProvider>
           <PlayerProvider>
-            <AppContent />
+            <ErrorBoundary>
+              <AppContent />
+            </ErrorBoundary>
           </PlayerProvider>
         </LibraryProvider>
       </UpdateProvider>

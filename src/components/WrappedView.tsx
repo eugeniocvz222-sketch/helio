@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo } from "react";
 import { IconX, IconChart, IconShare, IconDownload, IconDisc, IconUser, IconMusic } from "../Icons";
 import type { WrappedStats, DailyPlay } from "../types";
 
@@ -9,15 +9,20 @@ interface WrappedViewProps {
   onRefresh: () => void;
   onExportPoster: (base64Png: string, share: boolean) => Promise<void>;
   onPlayTrackById: (trackId: number) => void;
+  onClose: () => void;
 }
 
-export function WrappedView({ stats, loading, fileUrl, onRefresh, onExportPoster, onPlayTrackById }: WrappedViewProps) {
-  const [open, setOpen] = useState(true);
-
-  if (!open) return null;
-
-  // Heatmap data
+export function WrappedView({ stats, loading, fileUrl, onRefresh, onExportPoster, onPlayTrackById, onClose }: WrappedViewProps) {
+  // Hooks siempre al principio y en el mismo orden
   const heatmapDays = useMemo(() => buildHeatmapDays(stats?.dailyHeatmap ?? []), [stats?.dailyHeatmap]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
 
   const formatHours = (secs: number) => {
     const h = Math.floor(secs / 3600);
@@ -34,17 +39,21 @@ export function WrappedView({ stats, loading, fileUrl, onRefresh, onExportPoster
   };
 
   return (
-    <div className="modal-backdrop wrapped-view" role="dialog" aria-modal="true" aria-label="Helio Wrapped">
+    <div className="modal-backdrop wrapped-view" role="dialog" aria-modal="true" aria-label="Helio Wrapped" onClick={onClose}>
       <div className="wrapped-box" onClick={(e) => e.stopPropagation()}>
         {/* Header */}
         <div className="wrapped-header-row">
           <h2 className="wrapped-brand">🌻 Helio Wrapped</h2>
-          <button className="sheet-close" onClick={() => setOpen(false)} aria-label="Cerrar Wrapped">
+          <button className="sheet-close" onClick={onClose} aria-label="Cerrar Wrapped">
             <IconX />
           </button>
         </div>
 
         {loading && <p className="wrapped-loading">Generando tu resumen musical…</p>}
+
+        {!loading && !stats && (
+          <p className="wrapped-loading">Aún no hay suficientes datos de reproducción.</p>
+        )}
 
         {!loading && stats && (
           <>
